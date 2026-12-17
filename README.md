@@ -150,6 +150,8 @@ docker run -v "$PWD/state:/app/state" kestrel
 On first boot the container runs `init` (synthetic data) then `serve
 --interval-hours 24`. Mount `state/` and point `config.json` at your data.
 `serve` runs paper + review once per interval (read-only until you set `write`).
+`.dockerignore` keeps `.git/`, local `state/`, CSV data and caches out of the
+image build context.
 
 ## Limits
 

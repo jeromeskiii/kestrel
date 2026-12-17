@@ -1,0 +1,11 @@
+# Keep VCS metadata, local state, market data and caches out of the image context.
+.git
+.gitignore
+state/
+data/*.csv
+__pycache__/
+*.pyc
+.venv/
+.DS_Store
+.benchmarks/
+.pytest_cache/
