@@ -123,7 +123,17 @@ def settle_due(state_dir, bars, cfg: dict, use_llm: bool = False) -> list[dict]:
     capital = float(cfg["initial_capital"])
 
     for d in decisions:
+        if d["id"] in outcomes and d["id"] in lessons:
+            continue
         if d["id"] in outcomes:
+            outcome = outcomes[d["id"]]
+            text = llm.write_lesson(d, outcome) if use_llm else None
+            _append(state_dir, {
+                "kind": "lesson", "decision": d["id"],
+                "text": text or _deterministic_lesson(d, outcome),
+                "resolved_bar": outcome["resolved_bar"], "resolved_date": outcome["resolved_date"],
+                "recorded": utc_now(), "model": "llm" if text else "deterministic",
+            })
             continue
         obs = int(d.get("observation_bars", OBSERVATION_BARS_DEFAULT))
         applied_idx = int(d["applied_at_idx"])

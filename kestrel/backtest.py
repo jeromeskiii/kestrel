@@ -328,7 +328,7 @@ def run_backtest(
                 hit_sl = sl is not None and bar.low <= sl
                 hit_tp = tp is not None and bar.high >= tp
                 if hit_sl:
-                    close_position(sl, t, bar.ts, "stop_loss")
+                    close_position(min(sl, bar.open), t, bar.ts, "stop_loss")
                 elif hit_tp:
                     close_position(tp, t, bar.ts, "take_profit")
             else:
@@ -337,7 +337,7 @@ def run_backtest(
                 hit_sl = sl is not None and bar.high >= sl
                 hit_tp = tp is not None and bar.low <= tp
                 if hit_sl:
-                    close_position(sl, t, bar.ts, "stop_loss")
+                    close_position(max(sl, bar.open), t, bar.ts, "stop_loss")
                 elif hit_tp:
                     close_position(tp, t, bar.ts, "take_profit")
 

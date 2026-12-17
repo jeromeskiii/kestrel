@@ -59,9 +59,10 @@ def ensure_baseline(state_dir, cfg: dict, bars) -> dict:
         and baseline.get("version") == cfg["version"]
         and baseline.get("params") == cfg["params"]
     )
-    if fresh:
-        return baseline
-    baseline = compute_baseline(cfg, bars)
+    current = compute_baseline(cfg, bars)
+    if fresh and baseline.get("created_at"):
+        current["created_at"] = baseline["created_at"]
+    baseline = current
     save_baseline(state_dir, baseline)
     return baseline
 

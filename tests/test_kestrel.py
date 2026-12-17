@@ -138,6 +138,18 @@ class BacktestTests(unittest.TestCase):
         self.assertGreater(len(res.trades), 0)
         self.assertTrue(any(t.exit_reason == "stop_loss" for t in res.trades))
 
+    def test_stop_loss_fills_at_adverse_gap_open(self):
+        from datetime import datetime, timedelta
+        from kestrel.data import Bar
+
+        for prices, gap in (([100, 101, 102, 103, 104], 50), ([104, 103, 102, 101, 100], 150)):
+            bars = [Bar(datetime(2024, 1, 1) + timedelta(days=i), p, p, p, p, 1) for i, p in enumerate(prices)]
+            bars.append(Bar(datetime(2024, 1, 6), gap, gap, gap, gap, 1))
+            params = {**DEFAULT_PARAMS, "fast_ma": 1, "slow_ma": 2, "stop_loss_pct": .05, "take_profit_pct": .9}
+            result = run_backtest(bars, params, {"fee_bps": 0, "slippage_bps": 0})
+            self.assertEqual(result.trades[0].exit_reason, "stop_loss")
+            self.assertEqual(result.trades[0].exit_price, gap)
+
     def test_volatility_and_drag_metrics(self):
         # Masterclass takeaway: geometric compounding suffers volatility drag.
         res = run_backtest(self.bars, DEFAULT_PARAMS, COSTS, initial_capital=10000.0)
@@ -281,6 +293,18 @@ class FlowTests(unittest.TestCase):
         save_baseline(state_dir, baseline)
         return state_dir, cfg, bars, baseline
 
+    def test_baseline_metrics_follow_current_data_and_costs(self):
+        from kestrel.review import ensure_baseline
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir, cfg, bars, baseline = self._setup(tmp)
+            bars = extend_synthetic(bars, 100, seed=5)
+            cfg["costs"] = {"fee_bps": 25.0, "slippage_bps": 10.0}
+            current = ensure_baseline(state_dir, cfg, bars)
+            expected = compute_baseline(cfg, bars)
+            self.assertEqual(current["validation"], expected["validation"])
+            self.assertEqual(current["test"], expected["test"])
+
     def test_read_only_proposes_write_applies(self):
         with tempfile.TemporaryDirectory() as tmp:
             state_dir, cfg, bars, baseline = self._setup(tmp)
@@ -380,6 +404,19 @@ class FlowTests(unittest.TestCase):
                 # idempotent: re-settling writes nothing new
                 self.assertEqual(settle_due(state_dir, bars2, cfg), [])
                 self.assertEqual(len(load_entries(state_dir)), 3)
+
+    def test_settlement_recovers_missing_lesson(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir, cfg, bars, _ = self._setup(tmp)
+            cand = {"variable": "slow_ma", "old": 50, "new": 100,
+                    "params": {**DEFAULT_PARAMS, "slow_ma": 100}}
+            record_decision(state_dir, cfg, cand, 1, bars, "thesis", "falsifier")
+            future = extend_synthetic(bars, 30, seed=3)
+            with mock.patch("kestrel.memory._deterministic_lesson", side_effect=RuntimeError("interrupted")):
+                with self.assertRaises(RuntimeError):
+                    settle_due(state_dir, future, cfg)
+            settle_due(state_dir, future, cfg)
+            self.assertEqual([e["kind"] for e in load_entries(state_dir)], ["decision", "outcome", "lesson"])
 
     def test_lock_blocks_concurrent_review(self):
         with tempfile.TemporaryDirectory() as tmp:

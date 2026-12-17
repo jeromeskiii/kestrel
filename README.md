@@ -67,6 +67,36 @@ Or run `sh demo.sh` (uses `state-demo/`).
 - `report [--last | --number N]` — print a review report
 - `unlock [--force]` — clear a stale lock
 
+Baseline parameters remain frozen until promotion, but baseline validation and
+test metrics are recomputed for the current data, window boundaries, costs, and
+capital on each review. Stops crossed by an opening gap fill at the adverse open
+before slippage. An interrupted settlement with an outcome but no lesson is
+completed on the next settlement.
+
+## Remaining risks / known limitations
+
+- **High — paper ledger is not a continuous account.** It aggregates distinct
+  backtest trades, including potentially overlapping runs. This was not changed
+  because existing callers and tests rely on the append contract. Follow up with
+  an explicitly versioned continuous-account mode and migration of old ledgers;
+  do not interpret its current totals as one account's performance.
+- **High — promotion is not transactional across files.** An interruption can
+  save a strategy without its decision journal. A safe recovery protocol and
+  migration require a separate design; follow up with durable intent and restart
+  reconciliation, including fault-injection tests.
+- **High — imported bars lack strict financial validation.** Existing CSV loading
+  accepts and skips inputs that stricter validation would reject. Changing that
+  contract needs an explicit compatibility decision; follow up with a versioned
+  strict importer and UTC-normalized timestamps.
+- **Medium — serving does not refresh market data.** Existing deployments may
+  provide their own updater; automatic fetching or a freshness failure would
+  change their contract. Monitor the input file's latest timestamp externally and
+  add an opt-in freshness threshold in a follow-up.
+- **Medium — shared state is not consistently locked.** Concurrent `paper`,
+  `mode`, `advance`, and review operations can race. A shared locking protocol
+  requires compatibility and recovery design; operate with a single local writer
+  until that is implemented and tested.
+
 All state-using commands accept `--state DIR` (default `state`); `fetch` does not use state.
 
 ## What a review does
