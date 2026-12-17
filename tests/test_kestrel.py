@@ -46,6 +46,7 @@ from kestrel.review import (  # noqa: E402
     compute_baseline,
     goal_checks,
     run_review,
+    valid_params,
 )
 
 COSTS = {"fee_bps": 10.0, "slippage_bps": 5.0}
@@ -182,6 +183,32 @@ class BacktestTests(unittest.TestCase):
         half_var = 0.5 * (cm["ann_volatility_pct"] / 100.0) ** 2 * 100.0
         self.assertLess(abs(cm["volatility_drag_pct"] - half_var), 0.1 * half_var)
 
+    def test_vol_target_sizing_uses_trailing_volatility(self):
+        from kestrel.backtest import VOL_LOOKBACK_BARS
+
+        params = dict(DEFAULT_PARAMS)
+        params.update(fast_ma=20, slow_ma=50)
+        fixed = run_backtest(self.bars, params, COSTS, initial_capital=10000.0)
+        t = fixed.trades[0].entry_idx
+        closes = [b.close for b in self.bars]
+        rets = [closes[i] / closes[i - 1] - 1.0 for i in range(t - VOL_LOOKBACK_BARS, t)]
+        mean = sum(rets) / len(rets)
+        var = sum((r - mean) ** 2 for r in rets) / (len(rets) - 1)
+        rv = math.sqrt(var) * math.sqrt(periods_per_year(self.bars))
+
+        scaled = dict(params, vol_target_pct=0.10)
+        res = run_backtest(self.bars, scaled, COSTS, initial_capital=10000.0)
+        self.assertEqual(res.trades[0].entry_idx, t)
+        size = min(params["position_size_pct"], 0.10 / rv)
+        expected_units = 10000.0 * size / res.trades[0].entry_price
+        self.assertAlmostEqual(res.trades[0].units, expected_units, places=2)
+        self.assertLess(res.trades[0].units, fixed.trades[0].units)
+
+        # A high target exceeds the position_size_pct cap -> identical to fixed sizing.
+        capped = dict(params, vol_target_pct=0.15)
+        res_cap = run_backtest(self.bars, capped, COSTS, initial_capital=10000.0)
+        self.assertAlmostEqual(res_cap.trades[0].units, fixed.trades[0].units, places=6)
+
 
 class CandidateTests(unittest.TestCase):
     def test_every_candidate_changes_exactly_one_variable(self):
@@ -218,6 +245,29 @@ class CandidateTests(unittest.TestCase):
         metrics["sharpe"] = 0.2
         checks = goal_checks(metrics, goals)
         self.assertFalse(all(c["passed"] for c in checks))
+
+    def test_vol_target_in_grid_and_valid_params(self):
+        self.assertIn("vol_target_pct", PARAM_GRID)
+        vol_cands = [c for c in build_candidates(DEFAULT_PARAMS) if c["variable"] == "vol_target_pct"]
+        self.assertGreater(len(vol_cands), 0)
+        self.assertFalse(valid_params({**DEFAULT_PARAMS, "vol_target_pct": -0.1}))
+        self.assertTrue(valid_params({**DEFAULT_PARAMS, "vol_target_pct": 0.15}))
+
+    def test_bear_case_flags_vol_target_risk(self):
+        from kestrel.review import bear_case
+
+        sel = {
+            "candidate": {
+                "variable": "vol_target_pct",
+                "old": 0.0,
+                "new": 0.15,
+                "validation": {"trades": 10, "sharpe": 1.2, "max_drawdown_pct": 5.0},
+                "test": {"sharpe": 1.1},
+            },
+            "candidates_evaluated": 27,
+        }
+        bullets = bear_case(sel, {"trades": 10}, {"sharpe": 1.1}, {"observation_bars": 21})
+        self.assertTrue(any("trailing realized volatility" in b for b in bullets))
 
 
 class FlowTests(unittest.TestCase):

@@ -119,10 +119,13 @@ current bar) and injected into the review report and LLM context. Inspect with
 data to simulate new bars arriving so a pending decision settles.
 
 Strategy params: `fast_ma`, `slow_ma`, `min_momentum_pct`, `stop_loss_pct`,
-`take_profit_pct`, `position_size_pct`, `allow_short`.
-Edit `DEFAULT_GOALS`, `DEFAULT_PARAMS`, `PARAM_GRID`, `DEFAULT_COSTS` in
-`kestrel/config.py` to change targets, grid, or friction. Costs default to
-10 bps fee + 5 bps slippage per side.
+`take_profit_pct`, `position_size_pct`, `vol_target_pct`, `allow_short`.
+`vol_target_pct` is 0.0 (fixed `position_size_pct` sizing) by default; when
+positive, each new position is sized as `vol_target_pct / trailing realized
+volatility` (20-bar annualized lookback, known at the signal bar) capped at
+`position_size_pct`. Edit `DEFAULT_GOALS`, `DEFAULT_PARAMS`, `PARAM_GRID`,
+`DEFAULT_COSTS` in `kestrel/config.py` to change targets, grid, or friction.
+Costs default to 10 bps fee + 5 bps slippage per side.
 
 ## Data
 

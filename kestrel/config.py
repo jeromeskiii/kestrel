@@ -27,6 +27,7 @@ DEFAULT_PARAMS = {
     "stop_loss_pct": 0.05,
     "take_profit_pct": 0.12,
     "position_size_pct": 0.5,
+    "vol_target_pct": 0.0,
     "allow_short": True,
 }
 
@@ -38,6 +39,7 @@ PARAM_GRID = {
     "stop_loss_pct": [0.03, 0.05, 0.08, 0.12],
     "take_profit_pct": [0.06, 0.10, 0.15, 0.25],
     "position_size_pct": [0.25, 0.5, 0.75, 1.0],
+    "vol_target_pct": [0.0, 0.10, 0.15, 0.20, 0.25],
     "allow_short": [True, False],
 }
 
@@ -122,7 +124,11 @@ def load_config(state_dir) -> dict:
     p = state_paths(state_dir)["config"]
     if not p.exists():
         raise ConfigError(f"{p} not found; run `python -m kestrel init` first")
-    return json.loads(p.read_text())
+    cfg = json.loads(p.read_text())
+    # Forward-compatible defaults for configs written by older versions.
+    for key, value in DEFAULT_PARAMS.items():
+        cfg.setdefault("params", {}).setdefault(key, value)
+    return cfg
 
 
 def set_mode(state_dir, mode: str) -> dict:

@@ -6,6 +6,27 @@ from datetime import timedelta
 
 from .data import Bar
 
+VOL_LOOKBACK_BARS = 20
+
+
+def _annualized_vols(closes: list[float], ppy: float, lookback: int) -> list[float | None]:
+    """Annualized trailing volatility of close-to-close returns ending at each bar."""
+    n = len(closes)
+    rets: list[float | None] = [None] * n
+    for i in range(1, n):
+        if closes[i - 1] > 0:
+            rets[i] = closes[i] / closes[i - 1] - 1.0
+    out: list[float | None] = [None] * n
+    root_ppy = math.sqrt(ppy)
+    for i in range(lookback, n):
+        window = rets[i - lookback + 1 : i + 1]
+        if any(r is None for r in window):
+            continue
+        mean = sum(window) / lookback
+        var = sum((r - mean) ** 2 for r in window) / (lookback - 1)
+        out[i] = math.sqrt(var) * root_ppy
+    return out
+
 
 def sma(values: list[float], period: int) -> list[float | None]:
     if period <= 0:
@@ -214,12 +235,17 @@ def run_backtest(
     take_profit = float(params["take_profit_pct"])
     size_pct = float(params["position_size_pct"])
     allow_short = bool(params.get("allow_short", True))
+    vol_target = float(params.get("vol_target_pct", 0.0))
     fee_rate = float(costs["fee_bps"]) / 10000.0
     slip_rate = float(costs["slippage_bps"]) / 10000.0
 
     closes = [b.close for b in bars]
     fast = sma(closes, fast_ma)
     slow = sma(closes, slow_ma)
+    ppy = periods_per_year(bars[start_idx:end_idx])
+    vols = (
+        _annualized_vols(closes, ppy, VOL_LOOKBACK_BARS) if vol_target > 0.0 else None
+    )
 
     cash = float(initial_capital)
     side = 0
@@ -241,7 +267,12 @@ def run_backtest(
     def open_position(new_side: int, open_px: float, idx: int, ts) -> None:
         nonlocal cash, side, units, entry_price, entry_idx, entry_time, entry_fee
         px = buy_price(open_px) if new_side == 1 else sell_price(open_px)
-        notional = cash * size_pct
+        size = size_pct
+        if vol_target > 0.0 and vols is not None and idx > 0:
+            rv = vols[idx - 1]  # trailing vol known at the signal bar (no lookahead)
+            if rv is not None and rv > 0:
+                size = min(size_pct, vol_target / rv)
+        notional = cash * size
         units = notional / px
         entry_fee = notional * fee_rate
         cash -= entry_fee
@@ -339,7 +370,6 @@ def run_backtest(
         close_position(last_bar.close, end_idx - 1, last_bar.ts, "end_of_window")
         equity_curve[-1] = (last_bar.ts, cash)
 
-    ppy = periods_per_year(bars[start_idx:end_idx])
     metrics = _compute_metrics(equity_curve, trades, float(initial_capital), ppy)
     return BacktestResult(
         params=dict(params),

@@ -5,7 +5,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from . import llm, memory
-from .backtest import run_backtest
+from .backtest import VOL_LOOKBACK_BARS, run_backtest
 from .config import (
     PARAM_GRID,
     ConfigError,
@@ -112,6 +112,8 @@ def valid_params(params: dict) -> bool:
         if not (0.0 < float(params["position_size_pct"]) <= 1.0):
             return False
         if float(params["min_momentum_pct"]) < 0.0:
+            return False
+        if float(params.get("vol_target_pct", 0.0)) < 0.0:
             return False
     except (KeyError, TypeError, ValueError):
         return False
@@ -305,6 +307,12 @@ def bear_case(selection: dict, base_val: dict, base_test: dict, goals: dict) -> 
                 f"Low margin: runner-up `{runner_up['variable']}` {runner_up['old']} -> "
                 f"{runner_up['new']} is within {delta:.3f} Sharpe; the chosen variable may not be robust."
             )
+    if cand["variable"] == "vol_target_pct":
+        bullets.append(
+            "Volatility targeting: size = vol target / trailing realized volatility "
+            f"({VOL_LOOKBACK_BARS}-bar lookback), capped at position_size_pct; sizing lags "
+            "regime shifts and adds estimation noise."
+        )
     bullets.append(
         "Regime risk: validation and test are fixed historical slices; the edge may be specific to them."
     )
