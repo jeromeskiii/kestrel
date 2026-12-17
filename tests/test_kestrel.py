@@ -1,0 +1,313 @@
+from __future__ import annotations
+
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from kestrel.backtest import run_backtest, sma  # noqa: E402
+from kestrel.config import (  # noqa: E402
+    DEFAULT_PARAMS,
+    LockError,
+    PARAM_GRID,
+    init_state,
+    load_config,
+    save_baseline,
+    set_mode,
+    state_lock,
+    state_paths,
+)
+from kestrel.data import (  # noqa: E402
+    extend_synthetic,
+    generate_synthetic,
+    load_csv,
+    save_bars_csv,
+    split_indices,
+)
+from kestrel.ledger import append_trades, ledger_summary, load_ledger  # noqa: E402
+from kestrel.memory import (  # noqa: E402
+    load_entries,
+    recall_text,
+    record_decision,
+    settle_due,
+)
+from kestrel.review import (  # noqa: E402
+    backtest_window,
+    build_candidates,
+    compute_baseline,
+    goal_checks,
+    run_review,
+)
+
+COSTS = {"fee_bps": 10.0, "slippage_bps": 5.0}
+
+
+class DataTests(unittest.TestCase):
+    def test_synthetic_is_deterministic(self):
+        a = generate_synthetic(200, seed=7)
+        b = generate_synthetic(200, seed=7)
+        c = generate_synthetic(200, seed=8)
+        self.assertEqual(a, b)
+        self.assertNotEqual([x.close for x in a], [x.close for x in c])
+        for bar in a:
+            self.assertLessEqual(bar.low, min(bar.open, bar.close))
+            self.assertGreaterEqual(bar.high, max(bar.open, bar.close))
+
+    def test_split_indices_cover_all_without_overlap(self):
+        windows = split_indices(1000)
+        self.assertEqual(windows["train"][0], 0)
+        self.assertEqual(windows["train"][1], windows["validation"][0])
+        self.assertEqual(windows["validation"][1], windows["test"][0])
+        self.assertEqual(windows["test"][1], 1000)
+
+    def test_csv_round_trip(self):
+        bars = generate_synthetic(50, seed=3)
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "bars.csv"
+            save_bars_csv(bars, path)
+            loaded = load_csv(path)
+        self.assertEqual(len(loaded), 50)
+        self.assertAlmostEqual(loaded[0].close, bars[0].close, places=5)
+
+    def test_sma_known_values(self):
+        out = sma([1, 2, 3, 4, 5], 3)
+        self.assertEqual(out[:2], [None, None])
+        self.assertAlmostEqual(out[2], 2.0)
+        self.assertAlmostEqual(out[4], 4.0)
+
+
+class BacktestTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.bars = generate_synthetic(1200, seed=11)
+
+    def test_backtest_produces_metrics_and_trades(self):
+        res = run_backtest(self.bars, DEFAULT_PARAMS, COSTS, initial_capital=10000.0)
+        self.assertGreater(res.metrics["trades"], 0)
+        self.assertEqual(len(res.trades), res.metrics["trades"])
+        self.assertEqual(len(res.equity_curve), len(self.bars))
+        self.assertGreater(res.metrics["total_fees"], 0)
+        self.assertLessEqual(res.metrics["max_drawdown_pct"], 100.0)
+        # all trades carry non-zero costs
+        self.assertTrue(all(t.fees > 0 for t in res.trades))
+        # extra risk metrics
+        for key in (
+            "sortino",
+            "calmar",
+            "var_95_pct",
+            "expected_shortfall_pct",
+            "max_drawdown_peak_date",
+            "max_drawdown_trough_date",
+            "max_drawdown_recovered",
+        ):
+            self.assertIn(key, res.metrics)
+
+    def test_costs_reduce_returns(self):
+        cheap = run_backtest(
+            self.bars, DEFAULT_PARAMS, {"fee_bps": 0.0, "slippage_bps": 0.0}
+        )
+        expensive = run_backtest(
+            self.bars, DEFAULT_PARAMS, {"fee_bps": 100.0, "slippage_bps": 50.0}
+        )
+        self.assertGreater(cheap.final_equity, expensive.final_equity)
+
+    def test_stop_loss_conservative_tie(self):
+        # Bar touches both SL and TP on the trade's first bar -> must be stop_loss.
+        bars = generate_synthetic(80, seed=5)
+        params = dict(DEFAULT_PARAMS)
+        params.update(
+            fast_ma=2,
+            slow_ma=3,
+            min_momentum_pct=0.0,
+            stop_loss_pct=0.001,
+            take_profit_pct=0.001,
+            allow_short=False,
+            position_size_pct=1.0,
+        )
+        res = run_backtest(bars, params, COSTS)
+        self.assertGreater(len(res.trades), 0)
+        self.assertTrue(any(t.exit_reason == "stop_loss" for t in res.trades))
+
+
+class CandidateTests(unittest.TestCase):
+    def test_every_candidate_changes_exactly_one_variable(self):
+        base = dict(DEFAULT_PARAMS)
+        candidates = build_candidates(base)
+        self.assertGreater(len(candidates), 0)
+        for cand in candidates:
+            changed = [k for k in base if cand["params"][k] != base[k]]
+            self.assertEqual(len(changed), 1)
+            self.assertEqual(changed[0], cand["variable"])
+            self.assertEqual(cand["params"]["fast_ma"] < cand["params"]["slow_ma"], True)
+
+    def test_candidates_cover_grid(self):
+        candidates = build_candidates(DEFAULT_PARAMS)
+        variables = {c["variable"] for c in candidates}
+        for name in PARAM_GRID:
+            self.assertIn(name, variables)
+
+    def test_goal_checks(self):
+        metrics = {
+            "return_last_30d_pct": 6.0,
+            "sharpe": 1.5,
+            "max_drawdown_pct": 10.0,
+            "total_return_pct": 12.0,
+        }
+        goals = {
+            "target_return_pct_30d": 5.0,
+            "min_sharpe": 1.0,
+            "max_drawdown_pct": 20.0,
+            "failure_floor_pct": -15.0,
+        }
+        checks = goal_checks(metrics, goals)
+        self.assertTrue(all(c["passed"] for c in checks))
+        metrics["sharpe"] = 0.2
+        checks = goal_checks(metrics, goals)
+        self.assertFalse(all(c["passed"] for c in checks))
+
+
+class FlowTests(unittest.TestCase):
+    def _setup(self, tmp: str):
+        bars = generate_synthetic(2600, seed=42)
+        data_path = Path(tmp) / "demo.csv"
+        save_bars_csv(bars, data_path)
+        state_dir = Path(tmp) / "state"
+        cfg = init_state(state_dir, data_path, initial_capital=10000.0)
+        baseline = compute_baseline(cfg, bars)
+        save_baseline(state_dir, baseline)
+        return state_dir, cfg, bars, baseline
+
+    def test_read_only_proposes_write_applies(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir, cfg, bars, baseline = self._setup(tmp)
+
+            # paper trade writes ledger entries
+            res = backtest_window(cfg, bars, "test")
+            append_trades(state_dir, res.trades)
+            self.assertEqual(len(load_ledger(state_dir)), len(res.trades))
+
+            # read-only review never mutates params
+            first = run_review(state_dir)
+            cfg_after = load_config(state_dir)
+            self.assertEqual(cfg_after["params"], cfg["params"])
+            self.assertEqual(cfg_after["version"], 1)
+            self.assertEqual(first["status"], "candidate")
+            self.assertIn("PROPOSED", first["decision"])
+            self.assertTrue(Path(first["report"]).exists())
+
+            # write mode applies exactly one variable and bumps version
+            set_mode(state_dir, "write")
+            second = run_review(state_dir)
+            cfg_applied = load_config(state_dir)
+            self.assertTrue(second["applied"])
+            self.assertEqual(second["decision"], "APPLIED")
+            self.assertEqual(cfg_applied["version"], 2)
+            changed = [
+                k for k in cfg["params"] if cfg_applied["params"][k] != cfg["params"][k]
+            ]
+            self.assertEqual(len(changed), 1)
+
+            # history logged twice
+            history = state_paths(state_dir)["history"].read_text().strip().splitlines()
+            self.assertEqual(len(history), 2)
+            self.assertTrue(json.loads(history[0])["decision"].startswith("PROPOSED"))
+
+            # decision journal entry written before outcome; report has memory + bear case
+            entries = load_entries(state_dir)
+            self.assertEqual([e["kind"] for e in entries], ["decision"])
+            self.assertEqual(entries[0]["id"], second["decision_id"])
+            self.assertIn("thesis", entries[0])
+            self.assertIn("falsifier", entries[0])
+            report_text = Path(second["report"]).read_text()
+            self.assertIn("Bear case / pre-mortem", report_text)
+            self.assertIn("Falsifier:", report_text)
+            self.assertIn("Memory recall", report_text)
+
+    def test_memory_settlement_lesson_recall(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bars = generate_synthetic(2000, seed=42)
+            data_path = Path(tmp) / "demo.csv"
+            save_bars_csv(bars, data_path)
+            state_dir = Path(tmp) / "state"
+            cfg = init_state(state_dir, data_path)
+            cand = {
+                "variable": "slow_ma",
+                "old": 50,
+                "new": 100,
+                "params": {**DEFAULT_PARAMS, "slow_ma": 100},
+            }
+            with state_lock(state_dir):
+                d = record_decision(
+                    state_dir, cfg, cand, 1, bars, "thesis text", "falsifier text",
+                    observation_bars=21,
+                )
+                self.assertEqual(d["id"], "d001")
+                # not enough future bars yet
+                self.assertEqual(settle_due(state_dir, bars, cfg), [])
+                bars2 = extend_synthetic(bars, 30, seed=3)
+                settled = settle_due(state_dir, bars2, cfg)
+                self.assertEqual(len(settled), 1)
+                outcome = settled[0]
+                self.assertEqual(outcome["decision"], "d001")
+                self.assertEqual(outcome["sessions"], 21)
+                for key in (
+                    "forward_return_pct",
+                    "counterfactual_return_pct",
+                    "alpha_vs_counterfactual_pct",
+                    "benchmark_return_pct",
+                    "verdict",
+                ):
+                    self.assertIn(key, outcome)
+                entries = load_entries(state_dir)
+                self.assertEqual([e["kind"] for e in entries], ["decision", "outcome", "lesson"])
+                lesson = entries[-1]
+                self.assertEqual(lesson["model"], "deterministic")
+                self.assertIn("slow_ma", lesson["text"])
+                # recall includes lesson after settlement
+                recall = recall_text(state_dir, "demo.csv", latest_idx=len(bars2) - 1)
+                self.assertIn("slow_ma", recall)
+                self.assertIn("Lesson:", recall)
+                # cutoff before settlement hides outcome and lesson
+                recall_early = recall_text(
+                    state_dir, "demo.csv", latest_idx=d["applied_at_idx"]
+                )
+                self.assertIn("Outcome pending", recall_early)
+                self.assertNotIn("Lesson:", recall_early)
+                # idempotent: re-settling writes nothing new
+                self.assertEqual(settle_due(state_dir, bars2, cfg), [])
+                self.assertEqual(len(load_entries(state_dir)), 3)
+
+    def test_lock_blocks_concurrent_review(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir, *_ = self._setup(tmp)
+            with state_lock(state_dir):
+                with self.assertRaises(LockError):
+                    with state_lock(state_dir):
+                        pass
+                # force clears it
+                with state_lock(state_dir, force=True):
+                    pass
+            # released after context
+            with state_lock(state_dir):
+                pass
+
+    def test_ledger_summary(self):
+        rows = [
+            {"exit_time": "2026-01-01 00:00:00", "pnl": 100.0, "fees": 2.0},
+            {"exit_time": "2026-01-10 00:00:00", "pnl": -50.0, "fees": 2.0},
+            {"exit_time": "2026-01-20 00:00:00", "pnl": 25.0, "fees": 2.0},
+        ]
+        s = ledger_summary(rows, 10000.0)
+        self.assertEqual(s["trades"], 3)
+        self.assertAlmostEqual(s["net_pnl"], 75.0)
+        self.assertAlmostEqual(s["win_rate_pct"], 66.7, places=1)
+        self.assertAlmostEqual(s["return_30d_pct"], 0.75, places=2)
+        self.assertAlmostEqual(s["max_drawdown_pct"], 0.5, places=2)
+
+
+if __name__ == "__main__":
+    unittest.main()
