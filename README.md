@@ -128,6 +128,10 @@ Edit `DEFAULT_GOALS`, `DEFAULT_PARAMS`, `PARAM_GRID`, `DEFAULT_COSTS` in
 - Real data: `python -m kestrel fetch BTCUSDT --interval 1d --out data/btc.csv`
   (Binance first; Coinbase fallback caps at ~350 bars) or `init --data your.csv`
   with columns `timestamp,open,high,low,close,volume`.
+- `init` stores `data_path` relative to the working directory when the data file
+  lives under it (e.g. `data/demo.csv`), so a copied project and state keep
+  working after being moved; data outside the working directory is stored as an
+  absolute path. Run commands from the directory you initialized in.
 
 ## Optional LLM reflection
 

@@ -72,6 +72,19 @@ def state_paths(state_dir) -> dict[str, Path]:
     }
 
 
+def _portable_data_path(data_path) -> str:
+    """Store data under the working directory relative to it, else absolute.
+
+    Keeps a state directory usable after the project (and its data/) is moved;
+    commands are expected to run from the directory used for `init`.
+    """
+    resolved = Path(data_path).resolve()
+    try:
+        return str(resolved.relative_to(Path.cwd().resolve()))
+    except ValueError:
+        return str(resolved)
+
+
 def init_state(state_dir, data_path, initial_capital: float = 10000.0, force: bool = False) -> dict:
     p = state_paths(state_dir)
     p["state"].mkdir(parents=True, exist_ok=True)
@@ -82,7 +95,7 @@ def init_state(state_dir, data_path, initial_capital: float = 10000.0, force: bo
         "created_at": utc_now(),
         "mode": "read_only",
         "version": 1,
-        "data_path": str(Path(data_path).resolve()),
+        "data_path": _portable_data_path(data_path),
         "initial_capital": float(initial_capital),
         "params": dict(DEFAULT_PARAMS),
         "costs": dict(DEFAULT_COSTS),

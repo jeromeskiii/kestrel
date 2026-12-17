@@ -483,6 +483,26 @@ class CliRobustnessTests(unittest.TestCase):
                     with state_lock(state_dir):
                         pass
 
+    def test_init_stores_relative_data_path_within_cwd(self):
+        # D10: repo-local data is stored relative so a relocated state dir works.
+        from kestrel.cli import main as cli_main
+
+        with tempfile.TemporaryDirectory() as tmp:
+            old = os.getcwd()
+            os.chdir(tmp)
+            try:
+                with redirect_stdout(io.StringIO()):
+                    rc = cli_main(["init", "--state", "state"])
+                self.assertEqual(rc, 0)
+                cfg = json.loads(Path("state/config.json").read_text())
+                self.assertEqual(cfg["data_path"], "data/demo.csv")
+                self.assertTrue(Path(cfg["data_path"]).is_file())
+                with redirect_stdout(io.StringIO()):
+                    rc_status = cli_main(["status", "--state", "state"])
+                self.assertEqual(rc_status, 0)
+            finally:
+                os.chdir(old)
+
 
 if __name__ == "__main__":
     unittest.main()
