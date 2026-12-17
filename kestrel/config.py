@@ -158,7 +158,13 @@ def state_lock(state_dir, force: bool = False, ttl: int = LOCK_TTL_SECONDS):
                 f"state is locked by {info or 'unknown'} (age {age:.0f}s); "
                 "use `python -m kestrel unlock --force` to clear"
             )
-    fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    try:
+        fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except FileExistsError:
+        raise LockError(
+            f"state is locked by another process ({lock_path}); "
+            "use `python -m kestrel unlock --force` to clear"
+        ) from None
     try:
         os.write(fd, json.dumps({"pid": os.getpid(), "acquired_at": utc_now()}).encode())
     finally:

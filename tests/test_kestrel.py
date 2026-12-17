@@ -8,6 +8,7 @@ import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -392,6 +393,95 @@ class FlowTests(unittest.TestCase):
             cfg_second = load_config(state_dir)
             self.assertEqual(cfg_second["version"], 2)
             self.assertEqual(cfg_second["mode"], "read_only")
+
+
+class CliRobustnessTests(unittest.TestCase):
+    def _state(self, tmp):
+        bars = generate_synthetic(200, seed=42)
+        data_path = Path(tmp) / "demo.csv"
+        save_bars_csv(bars, data_path)
+        state_dir = Path(tmp) / "state"
+        init_state(state_dir, data_path)
+        return state_dir
+
+    def test_memory_settle_lock_error_is_clean(self):
+        # D3: a held lock must produce a clean CLI error, not a traceback.
+        from kestrel.cli import main as cli_main
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = self._state(tmp)
+            out = io.StringIO()
+            with state_lock(state_dir):
+                with redirect_stdout(out):
+                    rc = cli_main(["memory", "--state", str(state_dir), "--settle"])
+            self.assertEqual(rc, 1)
+            self.assertIn("error:", out.getvalue())
+            self.assertIn("locked", out.getvalue())
+
+    def test_failed_init_leaves_no_partial_state(self):
+        # D4: data validation happens before state is created.
+        from kestrel.cli import main as cli_main
+
+        with tempfile.TemporaryDirectory() as tmp:
+            short = Path(tmp) / "short.csv"
+            save_bars_csv(generate_synthetic(10, seed=1), short)
+            state_dir = Path(tmp) / "state"
+            out = io.StringIO()
+            with redirect_stdout(out):
+                rc = cli_main(["init", "--state", str(state_dir), "--data", str(short)])
+            self.assertEqual(rc, 1)
+            self.assertIn("error:", out.getvalue())
+            self.assertFalse(state_paths(state_dir)["config"].exists())
+            # a plain retry with valid data works without --force
+            good = Path(tmp) / "good.csv"
+            save_bars_csv(generate_synthetic(120, seed=1), good)
+            with redirect_stdout(io.StringIO()):
+                rc2 = cli_main(["init", "--state", str(state_dir), "--data", str(good)])
+            self.assertEqual(rc2, 0)
+            self.assertTrue(state_paths(state_dir)["config"].exists())
+
+    def test_report_number_out_of_range_is_clean(self):
+        # D5: report --number must bounds-check instead of raising IndexError.
+        from kestrel.cli import main as cli_main
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "state"
+            reviews = state_paths(state_dir)["reviews"]
+            reviews.mkdir(parents=True)
+            (reviews / "001-review-2026-01-01.md").write_text("first review")
+            out = io.StringIO()
+            with redirect_stdout(out):
+                rc = cli_main(["report", "--state", str(state_dir), "--number", "99"])
+            self.assertEqual(rc, 1)
+            self.assertIn("error:", out.getvalue())
+            out = io.StringIO()
+            with redirect_stdout(out):
+                rc1 = cli_main(["report", "--state", str(state_dir), "--number", "1"])
+                rc_default = cli_main(["report", "--state", str(state_dir)])
+            self.assertEqual((rc1, rc_default), (0, 0))
+            self.assertIn("first review", out.getvalue())
+
+    def test_serve_fails_fast_on_config_error(self):
+        # D7: serve must exit non-zero on a config error instead of retrying.
+        from kestrel.cli import main as cli_main
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "missing"
+            out = io.StringIO()
+            with redirect_stdout(out):
+                rc = cli_main(["serve", "--state", str(state_dir), "--once"])
+            self.assertEqual(rc, 1)
+            self.assertIn("error:", out.getvalue())
+            self.assertNotIn("sleeping", out.getvalue())
+
+    def test_lock_acquire_race_raises_lock_error(self):
+        # D9: losing an O_EXCL race must surface as LockError.
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "state"
+            with mock.patch("kestrel.config.os.open", side_effect=FileExistsError):
+                with self.assertRaises(LockError):
+                    with state_lock(state_dir):
+                        pass
 
 
 if __name__ == "__main__":

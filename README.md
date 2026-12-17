@@ -65,7 +65,7 @@ Or run `sh demo.sh` (uses `state-demo/`).
 - `report [--last | --number N]` — print a review report
 - `unlock [--force]` — clear a stale lock
 
-All commands accept `--state DIR` (default `state`).
+All state-using commands accept `--state DIR` (default `state`); `fetch` does not use state.
 
 ## What a review does
 
@@ -165,34 +165,43 @@ On first boot the container runs `init` (synthetic data) then `serve
 - Write mode is single-shot: an applied review persists `mode = read_only`, so
   unattended `serve`/`run` cycles only propose until you re-arm the gate with
   `mode write`.
-- Deferred (known, out of scope for this revision): a concurrent lock-acquire
-  race can raise `FileExistsError` instead of `LockError`; `memory --settle`
-  does not catch `LockError`; a failed `init` can leave a partial state
-  directory; `report --number` is not bounds-checked; `serve` retries config
-  errors indefinitely instead of failing fast.
+- Deferred/known: Docker/Railway deployment is unverified in this environment
+  (no Docker daemon), and demo artifacts are machine-specific (`state/demo`,
+  absolute `data_path`). The CLI assumes a single local user; lock/config
+  operations are not hardened against hostile concurrent actors.
 
 ## Hardening & validation
 
-Revision on branch `fix/medium-findings` fixes the three Medium findings from
-`docs/remediation-report.md`: ledger trade duplication on repeated paper/serve
-cycles (D1), incomplete `init --force` reset of memory/reviews (D2), and
-persistent `write` mode allowing unattended changes (D6).
+Revision `fix/medium-findings` (merged to `main`) fixed the three Medium
+findings from `docs/remediation-report.md`: ledger trade duplication on
+repeated paper/serve cycles (D1), incomplete `init --force` reset of
+memory/reviews (D2), and persistent `write` mode (D6).
+
+Revision `fix/low-findings` fixes the Low findings in
+`docs/remediation-report-low.md`: `memory --settle` lock errors print cleanly
+(D3), `init` validates data before creating state (D4), `report --number` is
+bounds-checked (D5), `serve` fails fast on config errors (D7), and a
+lock-acquire race raises `LockError` (D9).
 
 Verify locally:
 
 ```sh
-python3 -m pytest tests/ -q                        # 18 tests
+python3 -m pytest tests/ -q                        # 23 tests
 python3 -m kestrel paper --state state             # run twice: second prints new_trades=0
 python3 -m kestrel mode write --state state
 python3 -m kestrel review --state state            # APPLIED, then config mode returns to read_only
 python3 -m kestrel init --force --state state      # clears memory.jsonl and reviews/*.md
+python3 -m kestrel serve --state missing --once    # fails fast: error + exit 1
 ```
 
 Validation results (Python 3.14.4, pytest 9.1.1): baseline on `main` was
-14 passed; after the fixes 18 passed / 0 failed / 0 skipped (4 new tests, each
-failing before the fix and passing after). End-to-end CLI checks confirmed: a
+14 passed; after `fix/medium-findings` 18 passed; after `fix/low-findings`
+23 passed / 0 failed / 0 skipped / 0 blocked (9 new tests in total, each
+failing before its fix and passing after). End-to-end CLI checks confirmed: a
 second `paper` reports `new_trades=0` with `ledger_trades` unchanged; repeated
 `serve --once` leaves ledger totals unchanged; an applied review leaves
 `mode=read_only` and the next review only proposes; `init --force` leaves only
 `config.json`, `baseline.json` and an empty `reviews/`, and the next review is
-`#1`.
+`#1`; a held lock gives a clean `error: state is locked ...`; `init` with a
+short CSV leaves no state directory and a valid retry succeeds; `report
+--number 99` and `serve --state missing --once` fail fast with exit code 1.

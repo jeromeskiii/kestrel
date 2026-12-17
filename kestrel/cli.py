@@ -19,7 +19,14 @@ from .config import (
     state_lock,
     state_paths,
 )
-from .data import extend_synthetic, fetch_ohlcv, generate_synthetic, load_csv, save_bars_csv
+from .data import (
+    extend_synthetic,
+    fetch_ohlcv,
+    generate_synthetic,
+    load_csv,
+    save_bars_csv,
+    split_indices,
+)
 from .ledger import append_trades, ledger_summary, load_ledger
 from .review import backtest_window, compute_baseline, run_review
 
@@ -46,10 +53,13 @@ def cmd_init(args) -> int:
         bars = generate_synthetic(n_bars=args.bars, seed=args.seed)
         save_bars_csv(bars, data_path)
 
+    # Validate data and window split before creating state (no partial init).
+    bars = load_csv(data_path)
+    split_indices(len(bars))
+
     cfg = init_state(
         state_dir, data_path, initial_capital=args.capital, force=args.force
     )
-    bars = load_csv(cfg["data_path"])
     baseline = compute_baseline(cfg, bars)
     save_baseline(state_dir, baseline)
 
@@ -232,8 +242,11 @@ def cmd_serve(args) -> int:
             print(f"=== serve cycle {cycle} ===", flush=True)
             try:
                 _one_cycle(args.state, args.window, args.llm)
-            except (ConfigError, LockError) as exc:
+            except LockError as exc:
                 print(f"cycle error: {exc}", flush=True)
+            except ConfigError as exc:
+                print(f"error: {exc}", flush=True)
+                return 1
             if args.once:
                 break
             print(f"sleeping {args.interval_hours}h ...", flush=True)
@@ -263,7 +276,14 @@ def cmd_report(args) -> int:
     if not files:
         print("no reviews yet")
         return 1
-    target = files[-1] if args.last else files[int(args.number) - 1]
+    if args.last or int(args.number) == 0:
+        target = files[-1]
+    else:
+        number = int(args.number)
+        if not 1 <= number <= len(files):
+            print(f"error: review #{number} not found ({len(files)} available)")
+            return 1
+        target = files[number - 1]
     print(target.read_text())
     return 0
 
@@ -367,7 +387,7 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
     try:
         return int(args.func(args))
-    except (ConfigError, FileNotFoundError, ValueError) as exc:
+    except (ConfigError, LockError, FileNotFoundError, ValueError) as exc:
         print(f"error: {exc}")
         return 1
 
