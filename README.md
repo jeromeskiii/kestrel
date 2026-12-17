@@ -144,14 +144,16 @@ instructions, and forbid inventing numbers.
 
 ```sh
 docker build -t kestrel .
-docker run -v "$PWD/state:/app/state" kestrel
+docker run -v "$PWD/state:/app/state" -v "$PWD/data:/app/data" kestrel
 ```
 
 On first boot the container runs `init` (synthetic data) then `serve
---interval-hours 24`. Mount `state/` and point `config.json` at your data.
-`serve` runs paper + review once per interval (read-only until you set `write`).
-`.dockerignore` keeps `.git/`, local `state/`, CSV data and caches out of the
-image build context.
+--interval-hours 24`. If the default synthetic `data/demo.csv` is missing on a
+later boot (container recreated with only `state/` persisted) it is regenerated
+deterministically. Mount `state/` always, and `data/` for other datasets (or
+point `config.json` at a mounted real-data path). `serve` runs paper + review
+once per interval (read-only until you set `write`). `.dockerignore` keeps
+`.git/`, local `state/`, CSV data and caches out of the image build context.
 
 ## Limits
 
@@ -167,10 +169,11 @@ image build context.
 - Write mode is single-shot: an applied review persists `mode = read_only`, so
   unattended `serve`/`run` cycles only propose until you re-arm the gate with
   `mode write`.
-- Deferred/known: Docker/Railway deployment is unverified in this environment
-  (no Docker daemon), and demo artifacts are machine-specific (`state/demo`,
-  absolute `data_path`). The CLI assumes a single local user; lock/config
-  operations are not hardened against hostile concurrent actors.
+- Deferred/known: the Docker image build/run is verified (see
+  `docs/remediation-report-docker.md`), but a live Railway deployment is not
+  (no account/credentials here). Demo artifacts are machine-specific
+  (`state/demo`, absolute `data_path`). The CLI assumes a single local user;
+  lock/config operations are not hardened against hostile concurrent actors.
 
 ## Hardening & validation
 
@@ -184,6 +187,12 @@ Revision `fix/low-findings` fixes the Low findings in
 (D3), `init` validates data before creating state (D4), `report --number` is
 bounds-checked (D5), `serve` fails fast on config errors (D7), and a
 lock-acquire race raises `LockError` (D9).
+
+Revision `fix/docker-restart-data` fixes D11, a container-restart bug found
+while running the D8 Docker verification: the default synthetic `data/demo.csv`
+is now regenerated deterministically on boot when missing, so recreating a
+container with only `state/` mounted works. Docker build/run results are in
+`docs/remediation-report-docker.md`.
 
 Verify locally:
 
@@ -207,3 +216,7 @@ second `paper` reports `new_trades=0` with `ledger_trades` unchanged; repeated
 `#1`; a held lock gives a clean `error: state is locked ...`; `init` with a
 short CSV leaves no state directory and a valid retry succeeds; `report
 --number 99` and `serve --state missing --once` fail fast with exit code 1.
+The Docker image builds on `python:3.12-slim` and the container completes
+`init` + one `serve` cycle on first boot; a second fresh container with the
+same state volume regenerates the data, reports `new_trades=0` and creates
+review #2 (verified against Docker Desktop 29.10.2).

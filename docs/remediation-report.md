@@ -154,7 +154,7 @@ by this change:
 | D5 | Low | `report --number N` raises `IndexError` when N is out of range. |
 | D7 | Low | `serve` retries `ConfigError` forever on a bad/missing state dir instead of failing fast or capping retries. |
 | D9 | Low (Suspected) | `state_lock` can raise uncaught `FileExistsError` instead of `LockError` in a concurrent-acquire race. |
-| D8 | Info | Docker image / Railway deployment unverified (Docker daemon unavailable during audit). |
+| D8 | Info | Docker image build/run now verified (see `docs/remediation-report-docker.md`); Railway deployment itself unverified (no account/credentials). |
 | D10 | Info | Docs/portability nits: "all commands accept `--state`" (fetch does not); demo artifacts under `state/demo` vs `demo.sh`'s `state-demo`; machine-specific absolute `data_path` in demo state. |
 
 ## Validation results

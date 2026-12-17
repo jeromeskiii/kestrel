@@ -154,7 +154,7 @@ outstanding because no Docker daemon is available in this environment.
 
 | ID | Severity | Summary |
 |----|----------|---------|
-| D8 | Info | Docker image / Railway deployment still unverified (no Docker daemon available in the audit environment). |
+| D8 | Info | Docker image build/run verified in `docs/remediation-report-docker.md`; Railway deployment itself unverified (no account/credentials). |
 | D10 (rest) | Info | Demo artifacts live under `state/demo` while `demo.sh` uses `state-demo`; the committed demo `config.json` stores a machine-specific absolute `data_path`. |
 
 ## Validation results
