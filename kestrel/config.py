@@ -65,6 +65,7 @@ def state_paths(state_dir) -> dict[str, Path]:
         "config": s / "config.json",
         "baseline": s / "baseline.json",
         "ledger": s / "ledger.csv",
+        "memory": s / "memory.jsonl",
         "history": s / "history.jsonl",
         "reviews": s / "reviews",
         "lock": s / ".lock",
@@ -89,8 +90,10 @@ def init_state(state_dir, data_path, initial_capital: float = 10000.0, force: bo
     }
     save_config(state_dir, cfg)
     if force:
-        for key in ("baseline", "ledger", "history"):
+        for key in ("baseline", "ledger", "history", "memory"):
             p[key].unlink(missing_ok=True)
+        for report in p["reviews"].glob("*-review-*.md"):
+            report.unlink()
     return cfg
 
 

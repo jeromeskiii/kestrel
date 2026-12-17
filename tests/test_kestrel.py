@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import io
 import json
 import os
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -15,6 +17,7 @@ from kestrel.config import (  # noqa: E402
     LockError,
     PARAM_GRID,
     init_state,
+    load_baseline,
     load_config,
     save_baseline,
     set_mode,
@@ -307,6 +310,88 @@ class FlowTests(unittest.TestCase):
         self.assertAlmostEqual(s["win_rate_pct"], 66.7, places=1)
         self.assertAlmostEqual(s["return_30d_pct"], 0.75, places=2)
         self.assertAlmostEqual(s["max_drawdown_pct"], 0.5, places=2)
+
+    def test_append_trades_is_idempotent(self):
+        # D1: re-appending the same trades must not duplicate ledger rows.
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir, cfg, bars, baseline = self._setup(tmp)
+            res = backtest_window(cfg, bars, "test")
+            self.assertGreater(len(res.trades), 0)
+            first = append_trades(state_dir, res.trades)
+            second = append_trades(state_dir, res.trades)
+            self.assertEqual(first, len(res.trades))
+            self.assertEqual(second, 0)
+            self.assertEqual(len(load_ledger(state_dir)), len(res.trades))
+            # distinct trades (different params) are still appended
+            res2 = backtest_window(
+                {**cfg, "params": {**cfg["params"], "slow_ma": 100}}, bars, "test"
+            )
+            self.assertGreater(append_trades(state_dir, res2.trades), 0)
+
+    def test_paper_and_serve_do_not_duplicate_ledger(self):
+        # D1: repeated CLI cycles must leave ledger totals equal to one run.
+        from kestrel.cli import main as cli_main
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir, cfg, bars, baseline = self._setup(tmp)
+            expected = len(backtest_window(cfg, bars, "test").trades)
+            out = io.StringIO()
+            with redirect_stdout(out):
+                self.assertEqual(cli_main(["paper", "--state", str(state_dir)]), 0)
+                self.assertEqual(cli_main(["paper", "--state", str(state_dir)]), 0)
+                self.assertEqual(
+                    cli_main(["serve", "--state", str(state_dir), "--once"]), 0
+                )
+                self.assertEqual(
+                    cli_main(["serve", "--state", str(state_dir), "--once"]), 0
+                )
+            self.assertEqual(len(load_ledger(state_dir)), expected)
+            summary = ledger_summary(load_ledger(state_dir), float(cfg["initial_capital"]))
+            self.assertEqual(summary["trades"], expected)
+
+    def test_init_force_resets_memory_and_reviews(self):
+        # D2: init --force must clear memory.jsonl and prior review reports.
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir, cfg, bars, baseline = self._setup(tmp)
+            set_mode(state_dir, "write")
+            first = run_review(state_dir)
+            self.assertTrue(first["applied"])
+            self.assertEqual(len(load_entries(state_dir)), 1)
+            reviews = list(state_paths(state_dir)["reviews"].glob("*-review-*.md"))
+            self.assertEqual(len(reviews), 1)
+
+            cfg2 = init_state(state_dir, cfg["data_path"], force=True)
+            self.assertIsNone(load_baseline(state_dir))
+            self.assertEqual(load_ledger(state_dir), [])
+            self.assertFalse(state_paths(state_dir)["history"].exists())
+            self.assertEqual(load_entries(state_dir), [])
+            self.assertEqual(
+                list(state_paths(state_dir)["reviews"].glob("*-review-*.md")), []
+            )
+            self.assertEqual(cfg2["version"], 1)
+            self.assertEqual(cfg2["mode"], "read_only")
+
+            save_baseline(state_dir, compute_baseline(cfg2, bars))
+            second = run_review(state_dir)
+            self.assertEqual(second["review_no"], 1)
+
+    def test_write_mode_is_single_shot(self):
+        # D6: one mode write may apply one change, then reverts to read_only.
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir, cfg, bars, baseline = self._setup(tmp)
+            set_mode(state_dir, "write")
+            first = run_review(state_dir)
+            self.assertTrue(first["applied"])
+            cfg_after = load_config(state_dir)
+            self.assertEqual(cfg_after["mode"], "read_only")
+            self.assertEqual(cfg_after["version"], 2)
+            self.assertIn("Mode: `write`", Path(first["report"]).read_text())
+
+            second = run_review(state_dir)
+            self.assertFalse(second["applied"])
+            cfg_second = load_config(state_dir)
+            self.assertEqual(cfg_second["version"], 2)
+            self.assertEqual(cfg_second["mode"], "read_only")
 
 
 if __name__ == "__main__":

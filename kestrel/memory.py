@@ -18,7 +18,7 @@ OBSERVATION_BARS_DEFAULT = 21
 
 
 def memory_path(state_dir, path: Path | None = None) -> Path:
-    return state_paths(state_dir)["state"] / "memory.jsonl"
+    return state_paths(state_dir)["memory"]
 
 
 def _append(state_dir, entry: dict) -> None:

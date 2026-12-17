@@ -8,8 +8,9 @@ improvement → frozen baseline.
 It keeps the video's four pillars (accurate data, 24/7 loop, numeric goals,
 feedback loop) and adds fixes for the brief's weaknesses:
 
-- **Read-only by default.** Reviews propose; nothing changes until you manually
-  flip `mode` to `write`.
+- **Read-only by default, single-shot write gate.** Reviews propose; nothing
+  changes until you manually flip `mode` to `write`. One write-mode review can
+  apply at most one change, then `mode` reverts to `read_only`.
 - **Single-writer lock.** Two optimizers cannot mutate the strategy at once.
 - **One variable at a time.** Every candidate differs from the current params
   in exactly one field, so attribution stays clean.
@@ -41,8 +42,8 @@ $PY -m kestrel paper                # simulate current strategy on test window -
 $PY -m kestrel review               # read-only: proposes one change, writes report
 $PY -m kestrel report --last        # read the markdown review
 
-$PY -m kestrel mode write           # manual approval gate
-$PY -m kestrel review               # applies one change + saves new baseline
+$PY -m kestrel mode write           # single-shot manual approval gate
+$PY -m kestrel review               # applies one change, reverts to read_only
 $PY -m kestrel status
 ```
 
@@ -53,8 +54,8 @@ Or run `sh demo.sh` (uses `state-demo/`).
 - `init [--data CSV] [--bars N] [--seed S] [--capital C] [--force] [--state DIR]`
 - `fetch [SYMBOL] [--interval 1d] [--limit 1000] [--out data/x.csv]` — public Binance klines (Coinbase fallback)
 - `backtest [--window all|train|validation|test] [--json]`
-- `paper [--window test]` — run the strategy and append closed trades to `state/ledger.csv`
-- `mode read_only|write` — the manual gate before any strategy write
+- `paper [--window test]` — run the strategy and append new closed trades to `state/ledger.csv` (idempotent: trades already recorded are skipped)
+- `mode read_only|write` — single-shot manual gate: `write` lets the next review apply one change, then reverts to `read_only`
 - `review [--llm] [--force-unlock]` — weekly reflection under a single-writer lock
 - `run [--cycles N] [--window test]` — paper + review cycles (local demo)
 - `serve [--interval-hours 24] [--once]` — 24/7 loop, for containers/Railway
@@ -80,8 +81,9 @@ All commands accept `--state DIR` (default `state`).
 7. Settles any prior decision whose observation window has closed (new params vs
    old params and buy-and-hold), writes a lesson, and recalls past memory.
 8. In `read_only`: writes report and proposes. In `write`: applies params,
-   bumps version, saves new baseline, and records a decision (thesis + falsifier)
-   before its outcome is known.
+   bumps version, saves new baseline, records a decision (thesis + falsifier)
+   before its outcome is known, and reverts `mode` to `read_only` so the next
+   change needs a fresh manual gate.
 9. Writes `state/reviews/NNN-review-YYYY-MM-DD.md` and appends `state/history.jsonl`.
 
 ## State layout
@@ -155,3 +157,42 @@ On first boot the container runs `init` (synthetic data) then `serve
 - The fixed test window is reused as a gate each cycle, so repeated promotions
   can leak holdout information; use walk-forward folds for serious validation.
 - Synthetic data has an edge by construction; real markets are harder.
+- `paper`/`run`/`serve` re-simulate the fixed test window; the ledger is
+  idempotent on trade identity (re-recording the same trade appends nothing and
+  reports `new_trades=0`), but it is still a simulated paper log, not an
+  execution blotter. Trades identical to previously recorded ones are treated
+  as duplicates by design.
+- Write mode is single-shot: an applied review persists `mode = read_only`, so
+  unattended `serve`/`run` cycles only propose until you re-arm the gate with
+  `mode write`.
+- Deferred (known, out of scope for this revision): a concurrent lock-acquire
+  race can raise `FileExistsError` instead of `LockError`; `memory --settle`
+  does not catch `LockError`; a failed `init` can leave a partial state
+  directory; `report --number` is not bounds-checked; `serve` retries config
+  errors indefinitely instead of failing fast.
+
+## Hardening & validation
+
+Revision on branch `fix/medium-findings` fixes the three Medium findings from
+`docs/remediation-report.md`: ledger trade duplication on repeated paper/serve
+cycles (D1), incomplete `init --force` reset of memory/reviews (D2), and
+persistent `write` mode allowing unattended changes (D6).
+
+Verify locally:
+
+```sh
+python3 -m pytest tests/ -q                        # 18 tests
+python3 -m kestrel paper --state state             # run twice: second prints new_trades=0
+python3 -m kestrel mode write --state state
+python3 -m kestrel review --state state            # APPLIED, then config mode returns to read_only
+python3 -m kestrel init --force --state state      # clears memory.jsonl and reviews/*.md
+```
+
+Validation results (Python 3.14.4, pytest 9.1.1): baseline on `main` was
+14 passed; after the fixes 18 passed / 0 failed / 0 skipped (4 new tests, each
+failing before the fix and passing after). End-to-end CLI checks confirmed: a
+second `paper` reports `new_trades=0` with `ledger_trades` unchanged; repeated
+`serve --once` leaves ledger totals unchanged; an applied review leaves
+`mode=read_only` and the next review only proposes; `init --force` leaves only
+`config.json`, `baseline.json` and an empty `reviews/`, and the next review is
+`#1`.

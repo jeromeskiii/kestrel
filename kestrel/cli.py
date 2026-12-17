@@ -164,7 +164,8 @@ def cmd_mode(args) -> int:
     cfg = set_mode(args.state, args.mode)
     if args.mode == "write":
         print(
-            "mode set to write. The next `review` may change ONE parameter and update the baseline."
+            "mode set to write. The next `review` may change ONE parameter and update "
+            "the baseline, then mode returns to read_only."
         )
     else:
         print("mode set to read_only. Reviews will propose but never write changes.")

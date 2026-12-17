@@ -20,11 +20,58 @@ FIELDS = [
 ]
 
 
+def _trade_key(entry_time, exit_time, side, entry_price, exit_price, units) -> tuple:
+    """Stable trade identity used to keep ledger appends idempotent."""
+    return (
+        str(entry_time),
+        str(exit_time),
+        str(side),
+        f"{float(entry_price):.6f}",
+        f"{float(exit_price):.6f}",
+        f"{float(units):.6f}",
+    )
+
+
 def append_trades(state_dir, trades, run_id: str | None = None) -> int:
+    """Append closed trades to the ledger, skipping trades already recorded.
+
+    Identity is (entry_time, exit_time, side, entry_price, exit_price, units);
+    re-running the same paper/serve window therefore appends nothing. Returns
+    the number of rows actually appended.
+    """
     if not trades:
         return 0
     p = state_paths(state_dir)["ledger"]
     p.parent.mkdir(parents=True, exist_ok=True)
+
+    seen = set()
+    for row in load_ledger(state_dir):
+        try:
+            seen.add(
+                _trade_key(
+                    row["entry_time"],
+                    row["exit_time"],
+                    row["side"],
+                    row["entry_price"],
+                    row["exit_price"],
+                    row["units"],
+                )
+            )
+        except (KeyError, TypeError, ValueError):
+            continue
+
+    new_trades = []
+    for tr in trades:
+        key = _trade_key(
+            tr.entry_time, tr.exit_time, tr.side, tr.entry_price, tr.exit_price, tr.units
+        )
+        if key in seen:
+            continue
+        seen.add(key)
+        new_trades.append(tr)
+    if not new_trades:
+        return 0
+
     run_id = run_id or utc_now()
     new_file = not p.exists()
     logged = utc_now()
@@ -32,7 +79,7 @@ def append_trades(state_dir, trades, run_id: str | None = None) -> int:
         w = csv.DictWriter(f, fieldnames=FIELDS)
         if new_file:
             w.writeheader()
-        for tr in trades:
+        for tr in new_trades:
             w.writerow(
                 {
                     "run_id": run_id,
@@ -48,7 +95,7 @@ def append_trades(state_dir, trades, run_id: str | None = None) -> int:
                     "exit_reason": tr.exit_reason,
                 }
             )
-    return len(trades)
+    return len(new_trades)
 
 
 def load_ledger(state_dir) -> list[dict]:

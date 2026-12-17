@@ -491,7 +491,8 @@ def _build_report(
         "",
         "- Single-writer lock held during review; one variable per cycle.",
         f"- Mode `{cfg['mode']}`: writes happen only when mode is `write` "
-        "(`python -m kestrel mode write`).",
+        "(`python -m kestrel mode write`); write mode is single-shot and reverts "
+        "to `read_only` after an applied change.",
         "- Decisions are appended to `state/memory.jsonl` before the outcome is known; settlement "
         "compares new params vs old params and buy-and-hold over a fixed bar count.",
         f"- Next review due: {next_due.strftime('%Y-%m-%d')}.",
@@ -544,6 +545,8 @@ def run_review(state_dir, use_llm: bool = False, force_unlock: bool = False) -> 
             decision = "APPLIED"
             cfg["params"] = dict(cand["params"])
             cfg["version"] = int(cfg.get("version", 1)) + 1
+            # Single-shot manual gate: one approval applies at most one change.
+            cfg["mode"] = "read_only"
             save_config(state_dir, cfg)
             baseline = compute_baseline(cfg, bars)
             save_baseline(state_dir, baseline)
@@ -576,9 +579,10 @@ def run_review(state_dir, use_llm: bool = False, force_unlock: bool = False) -> 
             }
             llm_text = llm.reflect_report(context)
 
+        report_cfg = {**cfg, "mode": mode_used}  # report shows the mode used for this decision
         report = _build_report(
             review_no,
-            cfg,
+            report_cfg,
             baseline_before,
             lsummary,
             checks,
