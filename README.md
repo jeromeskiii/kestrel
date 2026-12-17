@@ -27,8 +27,10 @@ feedback loop) and adds fixes for the brief's weaknesses:
   decisions/outcomes/lessons are recalled into later reviews.
 - **Bear case / pre-mortem** before promotion: sample-size shrinkage,
   multiple-comparisons risk, low margin over the runner-up, holdout reuse.
-- **Richer risk metrics**: Sharpe, Sortino, Calmar, max drawdown with dates
-  and recovery, historical 1-bar VaR95 and expected shortfall.
+- **Richer risk metrics**: Sharpe, Sortino, Calmar, annualized volatility,
+  volatility drag (arithmetic minus geometric/log return, annualized; ≈ σ²/2
+  for small i.i.d. returns), max drawdown with dates and recovery, historical
+  1-bar VaR95 and expected shortfall.
 
 ## Quickstart
 

@@ -69,6 +69,8 @@ def _compute_metrics(equity_curve, trades, initial_capital, ppy) -> dict:
         "total_return_pct": 0.0,
         "return_last_30d_pct": 0.0,
         "annualized_return_pct": 0.0,
+        "ann_volatility_pct": 0.0,
+        "volatility_drag_pct": 0.0,
         "sharpe": 0.0,
         "sortino": 0.0,
         "calmar": 0.0,
@@ -97,6 +99,12 @@ def _compute_metrics(equity_curve, trades, initial_capital, ppy) -> dict:
             mean = sum(rets) / len(rets)
             var = sum((r - mean) ** 2 for r in rets) / (len(rets) - 1)
             std = math.sqrt(var)
+            # Annualized volatility of per-bar equity returns.
+            metrics["ann_volatility_pct"] = round(std * math.sqrt(ppy) * 100.0, 2)
+            # Volatility drag: arithmetic minus geometric (mean log) return (~ sigma^2 / 2).
+            if all(1.0 + r > 0.0 for r in rets):
+                mean_log = sum(math.log(1.0 + r) for r in rets) / len(rets)
+                metrics["volatility_drag_pct"] = round((mean - mean_log) * ppy * 100.0, 2)
             if std > 0:
                 metrics["sharpe"] = round(mean / std * math.sqrt(ppy), 3)
 

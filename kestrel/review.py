@@ -323,7 +323,9 @@ def _fmt_metrics(m: dict) -> str:
     return (
         f"- Return: {m.get('total_return_pct', 0.0)}% | 30d: {m.get('return_last_30d_pct', 0.0)}% "
         f"| Sharpe: {m.get('sharpe', 0.0)} | Sortino: {m.get('sortino', 0.0)} "
-        f"| Calmar: {m.get('calmar', 0.0)} | Max DD: {m.get('max_drawdown_pct', 0.0)}%{dd_dates} "
+        f"| Calmar: {m.get('calmar', 0.0)} | AnnVol: {m.get('ann_volatility_pct', 0.0)}% "
+        f"| VolDrag: {m.get('volatility_drag_pct', 0.0)}% "
+        f"| Max DD: {m.get('max_drawdown_pct', 0.0)}%{dd_dates} "
         f"| VaR95: {m.get('var_95_pct', 0.0)}% | ES95: {m.get('expected_shortfall_pct', 0.0)}% "
         f"| Trades: {m.get('trades', 0)} | Win rate: {m.get('win_rate_pct', 0.0)}% "
         f"| Profit factor: {pf if pf is not None else 'n/a'} | Fees: ${m.get('total_fees', 0.0)}"

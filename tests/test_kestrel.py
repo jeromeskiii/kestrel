@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import json
+import math
 import os
 import sys
 import tempfile
@@ -12,7 +13,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from kestrel.backtest import run_backtest, sma  # noqa: E402
+from kestrel.backtest import periods_per_year, run_backtest, sma  # noqa: E402
 from kestrel.config import (  # noqa: E402
     DEFAULT_PARAMS,
     LockError,
@@ -135,6 +136,51 @@ class BacktestTests(unittest.TestCase):
         res = run_backtest(bars, params, COSTS)
         self.assertGreater(len(res.trades), 0)
         self.assertTrue(any(t.exit_reason == "stop_loss" for t in res.trades))
+
+    def test_volatility_and_drag_metrics(self):
+        # Masterclass takeaway: geometric compounding suffers volatility drag.
+        res = run_backtest(self.bars, DEFAULT_PARAMS, COSTS, initial_capital=10000.0)
+        m = res.metrics
+        self.assertIn("ann_volatility_pct", m)
+        self.assertIn("volatility_drag_pct", m)
+        eq = [e for _, e in res.equity_curve]
+        rets = [eq[i] / eq[i - 1] - 1.0 for i in range(1, len(eq)) if eq[i - 1] > 0]
+        mean = sum(rets) / len(rets)
+        var = sum((r - mean) ** 2 for r in rets) / (len(rets) - 1)
+        ppy = periods_per_year(self.bars)
+        self.assertAlmostEqual(
+            m["ann_volatility_pct"],
+            round(math.sqrt(var) * math.sqrt(ppy) * 100.0, 2),
+            places=2,
+        )
+        days = (res.equity_curve[-1][0] - res.equity_curve[0][0]).total_seconds() / 86400.0
+        self.assertGreater(days, 0.0)
+        mean_log = sum(math.log(1.0 + r) for r in rets) / len(rets)
+        expected_drag = (mean - mean_log) * ppy * 100.0
+        self.assertAlmostEqual(m["volatility_drag_pct"], round(expected_drag, 2), places=2)
+        self.assertGreater(m["ann_volatility_pct"], 0.0)
+        self.assertGreater(m["volatility_drag_pct"], 0.0)
+        # Drag is bounded by total annualized variance (equal to sigma^2/2 only
+        # for small i.i.d. returns; this equity path is lumpy and mostly flat).
+        variance_pct = (m["ann_volatility_pct"] / 100.0) ** 2 * 100.0
+        self.assertLess(m["volatility_drag_pct"], variance_pct)
+        # Controlled small-return curve: alternating +1%/-1% daily returns gives
+        # drag ~ sigma^2 / 2 (arithmetic 0% vs geometric ~ -3.6%/yr).
+        from datetime import datetime, timedelta
+
+        from kestrel.backtest import _compute_metrics
+
+        curve = []
+        eqv = 10000.0
+        t0 = datetime(2024, 1, 1)
+        curve.append((t0, eqv))
+        for i in range(1, 731):
+            eqv *= 1.01 if i % 2 else 0.99
+            curve.append((t0 + timedelta(days=i), eqv))
+        cm = _compute_metrics(curve, [], 10000.0, 365.25)
+        self.assertGreater(cm["volatility_drag_pct"], 0.0)
+        half_var = 0.5 * (cm["ann_volatility_pct"] / 100.0) ** 2 * 100.0
+        self.assertLess(abs(cm["volatility_drag_pct"] - half_var), 0.1 * half_var)
 
 
 class CandidateTests(unittest.TestCase):
