@@ -119,6 +119,45 @@ Or run `sh demo.sh` (uses `state-demo/`).
 - `status` — config, params, goals, baseline, ledger, lock
 - `report [--last | --number N]` — print a review report
 - `unlock [--force]` — clear a stale lock
+- `wallet [ADDRESS] [--days N] [--max-fills N] [--network mainnet|testnet] [--refresh] [--out DIR] [--fee-bps B] [--no-twap] [--no-timing] [--timing-days N] [--no-latency] [--latency-days N] [--json]` — stdlib-only forensic analysis of any Hyperliquid wallet (no key needed)
+
+## Wallet forensic analysis
+
+`python -m kestrel wallet 0xWALLET` answers the same three questions as a
+Polymarket wallet report, for Hyperliquid perps:
+
+1. **What does it do?** — fills, volume, maker/taker, sizing, long/short bias,
+   entry timing vs prior 15m/1h/4h/12h/24h moves, and seconds-level latency
+   alignment vs Binance 1s klines.
+2. **Skill or luck?** — reconstructed round-trip trades, win rate, profit
+   factor, t-test p-value, coin-flip test, concentration, fee sensitivity.
+3. **Does it still work?** — closedPnl − fees + funding, fee drag, recent 30d
+   vs prior 30d, drawdown, daily Sharpe, BTC vol-regime dependence, live
+   positions and account state.
+
+Uses only the public Hyperliquid info API + Binance Vision 1s files; caches
+under `data/wallet_cache/` and writes `reports/<address>/report.md`,
+`metrics.json`, and dependency-free `charts.svg`. If `ADDRESS` is omitted it
+falls back to `KESTREL_HYPERLIQUID_ACCOUNT_ADDRESS`. Use `--days 0` for full
+history; `--network testnet` for testnet wallets.
+
+Verify:
+
+```sh
+python3 -m pytest tests/test_wallet.py -q -p no:cacheprovider
+python3 -m kestrel wallet 0xWALLET --days 90 --quiet
+# optional faster path (skips Binance 1s + HL candle timing):
+python3 -m kestrel wallet 0xWALLET --no-latency --no-timing --json
+```
+
+Validation (2026-12-17, Python 3.14.4 / pytest 9.1.1):
+- Unit/CLI coverage in `tests/test_wallet.py` (round-trips, flips, skill
+  metrics, report/charts paths, CLI wiring) — included in full suite
+  **177 passed / 0 failed**.
+- Live smoke against public Hyperliquid wallet `0x5661…cbf5` (no key): report
+  + `metrics.json` + `charts.svg` written under `reports/<address>/` using
+  public info API fills/funding/account state and Binance Vision 1s latency
+  alignment.
 
 Baseline parameters remain frozen until promotion, but baseline validation and
 test metrics are recomputed for the current data, window boundaries, costs, and
@@ -150,6 +189,14 @@ completed on the next settlement.
   `docs/remediation-report.md` Round 2 for acceptance evidence and residual
   risks. Remaining Medium-severity residual risks are tracked there and in the
   Ops/Crash sections above.
+- **Low — `wallet` forensics are research-only and not wired into execution.**
+  Assumptions: public Hyperliquid info + Binance Vision only (no trading key);
+  round-trips reconstructed from fills/`startPosition` (flips/scaling/API gaps
+  are best-effort); skill t-test assumes independent trades; fills default-capped
+  at 30k most recent; current UTC Binance 1s day may be missing until published;
+  coins without a Binance USDT pair skip latency alignment. Deferred: Hyperdash
+  PnL-cohort wallet ranking as a Kestrel signal, pair-lock (perp-irrelevant),
+  and any live-execution coupling to wallet scores.
 
 All state-using commands accept `--state DIR` (default `state`); `fetch` does not use state.
 
@@ -742,14 +789,22 @@ scheduled closed-bar refresh/UTC/dedupe/gap/staleness fail-closed data loop
 locking plus durable promotion-intent/restart reconciliation and broker-order
 crash recovery (`tests/test_safety.py`, 9 tests). Targeted command:
 `python3 -m pytest tests/test_live_data.py tests/test_safety.py -q
--p no:cacheprovider` -> 37 passed. Full suite: `python3 -m pytest tests/ -q
--p no:cacheprovider` -> 147 passed / 0 failed / 0 skipped / 0 blocked (baseline
-`main` 9ff7f23: 31 passed).
+-p no:cacheprovider` -> 37 passed. Full suite after wallet forensics:
+`python3 -m pytest tests/ -q -p no:cacheprovider` -> **177 passed** / 0 failed
+/ 0 skipped / 0 blocked (baseline `main` 9ff7f23: 31 passed; prior ops/security
+baseline: 147 passed).
+
+The Hyperliquid wallet forensic analyzer adds `kestrel/wallet.py`, the
+`wallet` CLI command, and `tests/test_wallet.py`. It mirrors Polymarket-style
+behavior / skill / decay reports for perps, including Binance 1s latency
+alignment, with stdlib-only deps. See **Wallet forensic analysis** above for
+verify commands and the 2026-12-17 live smoke on `0x5661…cbf5`.
 
 Verify locally:
 
 ```sh
-python3 -m pytest tests/ -q                        # 147 tests
+python3 -m pytest tests/ -q -p no:cacheprovider   # 177 tests
+python3 -m pytest tests/test_wallet.py -q -p no:cacheprovider
 python3 -m kestrel paper --state state             # run twice: second prints new_trades=0
 python3 -m kestrel mode write --state state
 python3 -m kestrel review --state state            # APPLIED, then config mode returns to read_only
@@ -767,16 +822,20 @@ failing before its fix and passing after); after the execution layer
 after the risk controls 116 passed / 0 failed / 0 skipped; after the venue/
 instrument/funding/fee update 127 passed / 0 failed / 0 skipped; after the
 crash/concurrency safety update 136 passed / 0 failed / 0 skipped; after the
-ops/security update 147 passed / 0 failed / 0 skipped. End-to-end CLI checks
-confirmed: a
+ops/security update 147 passed / 0 failed / 0 skipped; after the Hyperliquid
+wallet forensic analyzer (**WALLET-HL-1** parity with Polymarket wallet reports,
+including 1s/2s/5s/10s/30s/60s latency alignment) **177 passed** / 0 failed /
+0 skipped. End-to-end CLI checks confirmed: a
 second `paper` reports `new_trades=0` with `ledger_trades` unchanged; repeated
 `serve --once` leaves ledger totals unchanged; an applied review leaves
 `mode=read_only` and the next review only proposes; `init --force` leaves only
 `config.json`, `baseline.json` and an empty `reviews/`, and the next review is
 `#1`; a held lock gives a clean `error: state is locked ...`; `init` with a
 short CSV leaves no state directory and a valid retry succeeds; `report
---number 99` and `serve --state missing --once` fail fast with exit code 1.
-The Docker image builds on `python:3.12-slim` and the container completes
-`init` + one `serve` cycle on first boot; a second fresh container with the
-same state volume regenerates the data, reports `new_trades=0` and creates
-review #2 (verified against Docker Desktop 29.10.2).
+--number 99` and `serve --state missing --once` fail fast with exit code 1;
+`wallet` live smoke on `0x5661…cbf5` writes `report.md` / `metrics.json` /
+`charts.svg` without requiring a trading key. The Docker image builds on
+`python:3.12-slim` and the container completes `init` + one `serve` cycle on
+first boot; a second fresh container with the same state volume regenerates the
+data, reports `new_trades=0` and creates review #2 (verified against Docker
+Desktop 29.10.2).

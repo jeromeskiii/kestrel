@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import sys
 import time
 from pathlib import Path
 
@@ -74,6 +76,7 @@ from .venue import (
     apply_venue_config,
     validate_market_config,
 )
+from .wallet import WalletError, analyze_wallet
 
 
 def _add_state(p: argparse.ArgumentParser) -> None:
@@ -1123,6 +1126,36 @@ def cmd_report(args) -> int:
     return 0
 
 
+def cmd_wallet(args) -> int:
+    address = args.address or os.environ.get("KESTREL_HYPERLIQUID_ACCOUNT_ADDRESS")
+    if not address:
+        print("error: wallet address required (positional or KESTREL_HYPERLIQUID_ACCOUNT_ADDRESS)")
+        return 1
+    result = analyze_wallet(
+        address,
+        days=args.days,
+        max_fills=args.max_fills,
+        network=args.network,
+        include_twap=not args.no_twap,
+        refresh=args.refresh,
+        cache_dir=args.cache_dir,
+        out_dir=args.out,
+        timing=not args.no_timing,
+        timing_days=args.timing_days,
+        max_coins=args.max_coins,
+        latency=not args.no_latency,
+        latency_days=args.latency_days,
+        fee_bps=args.fee_bps,
+        log=(None if args.quiet else (lambda msg: print(msg, file=sys.stderr))),
+    )
+    if args.json:
+        print(json.dumps(result["metrics"], indent=2, default=str))
+    else:
+        print(result["report"])
+        print(f"saved: {result['paths']['report']} · {result['paths']['metrics']} · {result['paths']['charts']}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="kestrel",
@@ -1343,6 +1376,28 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--number", type=int, default=0)
     p.set_defaults(func=cmd_report)
 
+    p = sub.add_parser(
+        "wallet",
+        help="forensic analysis of a Hyperliquid wallet (skill vs luck, fees, timing, latency)",
+    )
+    p.add_argument("address", nargs="?", help="wallet address (default: KESTREL_HYPERLIQUID_ACCOUNT_ADDRESS)")
+    p.add_argument("--days", type=int, default=90, help="lookback days, 0 = all history (default 90)")
+    p.add_argument("--max-fills", type=int, default=30000, help="cap fills to most recent N, 0 = unlimited")
+    p.add_argument("--network", choices=["mainnet", "testnet"], default="mainnet")
+    p.add_argument("--refresh", action="store_true", help="ignore cached API data")
+    p.add_argument("--cache-dir", default="data/wallet_cache", help="cache directory")
+    p.add_argument("--out", default=None, help="report directory (default reports/<address>)")
+    p.add_argument("--fee-bps", type=float, default=0.0, help="hypothetical extra fee bps for sensitivity")
+    p.add_argument("--no-twap", action="store_true", help="exclude TWAP slice fills")
+    p.add_argument("--no-timing", action="store_true", help="skip entry timing vs prior price move")
+    p.add_argument("--timing-days", type=int, default=30, help="recent days of entries for entry timing")
+    p.add_argument("--max-coins", type=int, default=8, help="max coins for entry timing candles")
+    p.add_argument("--no-latency", action="store_true", help="skip Binance 1s latency alignment")
+    p.add_argument("--latency-days", type=int, default=3, help="recent days of entries for latency alignment")
+    p.add_argument("--quiet", action="store_true", help="suppress progress logs")
+    p.add_argument("--json", action="store_true", help="print machine-readable metrics JSON")
+    p.set_defaults(func=cmd_wallet)
+
     return parser
 
 
@@ -1367,6 +1422,7 @@ def main(argv=None) -> int:
         LiveStateError,
         AccountError,
         RiskError,
+        WalletError,
     ) as exc:
         print(f"error: {exc}")
         return 1
