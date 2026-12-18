@@ -93,7 +93,7 @@ Or run `sh demo.sh` (uses `state-demo/`).
 ## Commands
 
 - `init [--data CSV] [--bars N] [--seed S] [--capital C] [--force] [--state DIR] [--tiny] [--ip-allowlist CIDRS] [--api-key-source env|keychain] [--source synthetic|file|binance|coinbase] [--venue retail_conservative|binance_spot|coinbase_spot|kraken_spot|binance_usdm|retail_futures] [--allow-short] [--symbol S] [--interval I] [--refresh] [--max-staleness-bars N]` — `--allow-short` is rejected on spot venues; futures/margin venues enable it plus funded shorting; `--tiny` sets $100 capital and tight caps
-- `fetch [SYMBOL] [--interval 1d] [--limit 1000] [--out data/x.csv] [--source auto|binance|coinbase]` — fetch closed bars only; Binance paginates past 1000 bars (Coinbase fallback single-page)
+- `fetch [SYMBOL] [--interval 1d] [--limit 1000] [--out data/x.csv] [--source auto|binance|coinbase]` — fetch closed bars only; Binance pages backwards via `endTime` past 1000 bars (Coinbase fallback single-page)
 - `refresh [--source binance|coinbase] [--symbol S] [--interval I] [--max-staleness-bars N] [--json]` — fetch closed bars into the state CSV, dedupe/gap-check, and fail closed if stale
 - `backtest [--window all|train|validation|test] [--json]`
 - `paper [--window test]` — legacy historical window simulation: replay `backtest_window()` and append new closed trades to `state/ledger.csv` (idempotent: trades already recorded are skipped). The live loop (`serve`/`run`/`live`) uses the position state machine and continuous account ledger instead.
@@ -550,13 +550,16 @@ docker build -t kestrel .
 docker run -v "$PWD/state:/app/state" -v "$PWD/data:/app/data" kestrel
 ```
 
-On first boot the container runs `init` (synthetic data) then `serve
---interval-hours 24`. If the default synthetic `data/demo.csv` is missing on a
-later boot (container recreated with only `state/` persisted) it is regenerated
-deterministically. Mount `state/` always, and `data/` for other datasets (or
-point `config.json` at a mounted real-data path). `serve` runs paper + review
-once per interval (read-only until you set `write`). `.dockerignore` keeps
-`.git/`, local `state/`, CSV data and caches out of the image build context.
+On first boot (no `state/config.json`) the entrypoint fetches closed Binance
+daily bars into `data/btc.csv`, runs `init --tiny --source binance --refresh
+--venue binance_spot` (read-only strategy mode), then starts `serve
+--interval-hours 24`. Mount `state/` always and `data/` to keep the CSV across
+container recreation. Override `KESTREL_SYMBOL`, `KESTREL_INTERVAL`,
+`KESTREL_SOURCE`, `KESTREL_VENUE`, `KESTREL_FETCH_LIMIT`,
+`KESTREL_IP_ALLOWLIST` (current public IP/CIDR) and `KESTREL_SERVE_INTERVAL_HOURS`
+as needed. `serve` runs the live cycle once per interval (read-only until you
+set `write`). `.dockerignore` keeps `.git/`, local `state/`, CSV data and caches
+out of the image build context.
 
 ## Limits
 

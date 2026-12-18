@@ -310,16 +310,15 @@ def fetch_binance(
     now_naive = normalize_utc(now) if now is not None else utc_now_dt()
     now_ms = int(now_naive.replace(tzinfo=timezone.utc).timestamp() * 1000)
     bars_by_ts: dict[datetime, Bar] = {}
-    fetched_rows = 0
-    start_ms = None
-    while fetched_rows < limit:
-        want = min(1000, limit - fetched_rows)
+    end_ms = None
+    while len(bars_by_ts) < limit:
+        want = min(1000, limit - len(bars_by_ts))
         url = (
             "https://api.binance.com/api/v3/klines"
             f"?symbol={symbol.upper()}&interval={interval}&limit={want}"
         )
-        if start_ms is not None:
-            url += f"&startTime={int(start_ms)}"
+        if end_ms is not None:
+            url += f"&endTime={int(end_ms)}"
         with urllib.request.urlopen(url, timeout=20) as resp:
             raw = json.loads(resp.read().decode())
         if not raw:
@@ -340,12 +339,17 @@ def fetch_binance(
                 close=float(k[4]),
                 volume=float(k[5]),
             )
-        fetched_rows += len(raw)
         if len(raw) < want:
             break
-        last_open_ms = int(raw[-1][0])
-        start_ms = last_open_ms + sec * 1000
-    return [bars_by_ts[ts] for ts in sorted(bars_by_ts)]
+        # Binance returns the most recent rows first; page backwards by endTime
+        # so backfills older than one 1000-row page still reach the newest bar.
+        first_open_ms = int(raw[0][0])
+        next_end_ms = first_open_ms - 1
+        if end_ms is not None and next_end_ms >= end_ms:
+            break
+        end_ms = next_end_ms
+    ordered = [bars_by_ts[ts] for ts in sorted(bars_by_ts)]
+    return ordered[-limit:]
 
 
 def fetch_coinbase(

@@ -171,24 +171,21 @@ class ClosedAndFetchTests(unittest.TestCase):
     def test_fetch_binance_paginates_past_1000(self):
         now = datetime(2035, 1, 1)
         start = datetime(2026, 1, 1)
+        all_rows = [
+            binance_kline(start + timedelta(days=i), 100 + i) for i in range(2500)
+        ]
+        first_open_ms = int(start.replace(tzinfo=timezone.utc).timestamp() * 1000)
 
         def fake_urlopen(url, timeout=20):
             query = parse_qs(urlparse(url).query)
-            if "startTime" not in query:
-                rows = [
-                    binance_kline(start + timedelta(days=i), 100 + i)
-                    for i in range(1000)
-                ]
-            else:
-                start_ms = int(query["startTime"][0])
-                first = datetime.fromtimestamp(start_ms / 1000, tz=timezone.utc).replace(
-                    tzinfo=None
-                )
-                rows = [
-                    binance_kline(first + timedelta(days=i), 200 + i)
-                    for i in range(500)
-                ]
-            return FakeResponse(rows)
+            want = int(query["limit"][0])
+            end_ms = (
+                int(query["endTime"][0])
+                if "endTime" in query
+                else all_rows[-1][0]
+            )
+            eligible = [r for r in all_rows if r[0] <= end_ms]
+            return FakeResponse(eligible[-want:])
 
         with mock.patch("kestrel.data.urllib.request.urlopen", side_effect=fake_urlopen) as m:
             bars = fetch_binance("BTCUSDT", "1d", 1500, now=now)
@@ -196,10 +193,35 @@ class ClosedAndFetchTests(unittest.TestCase):
         self.assertEqual(m.call_count, 2)
         second_url = m.call_args_list[1].args[0]
         second_q = parse_qs(urlparse(second_url).query)
-        expected_start = int(start.replace(tzinfo=timezone.utc).timestamp() * 1000) + 1000 * 86400000
-        self.assertEqual(int(second_q["startTime"][0]), expected_start)
+        expected_end = first_open_ms + 1500 * 86400000 - 1
+        self.assertEqual(int(second_q["endTime"][0]), expected_end)
         self.assertEqual(len({b.ts for b in bars}), 1500)
         self.assertEqual(bars, sorted(bars, key=lambda b: b.ts))
+        self.assertEqual(bars[-1].ts, start + timedelta(days=2499))
+
+    def test_fetch_binance_backfills_when_newest_bar_unclosed(self):
+        now = datetime(2026, 2, 9, 12, 0)
+        start = datetime(2026, 1, 1)
+        all_rows = [
+            binance_kline(start + timedelta(days=i), 100 + i) for i in range(40)
+        ]
+
+        def fake_urlopen(url, timeout=20):
+            query = parse_qs(urlparse(url).query)
+            want = int(query["limit"][0])
+            end_ms = (
+                int(query["endTime"][0])
+                if "endTime" in query
+                else all_rows[-1][0]
+            )
+            eligible = [r for r in all_rows if r[0] <= end_ms]
+            return FakeResponse(eligible[-want:])
+
+        with mock.patch("kestrel.data.urllib.request.urlopen", side_effect=fake_urlopen):
+            bars = fetch_binance("BTCUSDT", "1d", 20, now=now)
+        self.assertEqual(len(bars), 20)
+        self.assertEqual(bars[-1].ts, datetime(2026, 2, 8))
+        self.assertEqual(bars[0].ts, datetime(2026, 1, 20))
 
     def test_fetch_coinbase_filters_unclosed(self):
         now = datetime(2026, 1, 2, 12, 0)
