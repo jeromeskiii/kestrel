@@ -406,6 +406,30 @@ class HyperliquidBrokerTests(unittest.TestCase):
             self.assertEqual(orders[0].quantity, 0.25)
             self.assertEqual(broker.get_market_price("BTC"), 45000.0)
 
+    def test_filters_unmanaged_symbols_from_positions_orders_and_fills(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            info = FakeInfo()
+            info.payloads["clearinghouseState"] = {
+                "marginSummary": {"accountValue": "18.9", "totalMarginUsed": "11.0"},
+                "withdrawable": "7.9",
+                "assetPositions": [
+                    {"position": {"coin": "SOL", "szi": "0.2", "entryPx": "70.0"}},
+                    {"position": {"coin": "BTC", "szi": "0.001", "entryPx": "45000"}},
+                ],
+            }
+            info.payloads["frontendOpenOrders"] = [
+                {"coin": "SOL", "side": "A", "limitPx": "80", "sz": "0.2", "oid": 1},
+                {"coin": "BTC", "side": "A", "limitPx": "44000", "sz": "0.001", "oid": 2},
+            ]
+            info.payloads["userFills"] = [
+                {"coin": "SOL", "side": "B", "sz": "0.2", "px": "70", "time": 1000, "oid": 1, "tid": 10},
+                {"coin": "BTC", "side": "B", "sz": "0.001", "px": "45000", "time": 2000, "oid": 2, "tid": 11},
+            ]
+            broker = make_broker(tmp, info=info)
+            self.assertEqual(set(broker.get_positions()), {"BTC"})
+            self.assertEqual({o.symbol for o in broker.get_open_orders()}, {"BTC"})
+            self.assertEqual({f.symbol for f in broker.get_fills()}, {"BTC"})
+
     def test_place_market_limit_and_trigger_orders(self):
         with tempfile.TemporaryDirectory() as tmp:
             exchange = FakeExchange()

@@ -337,6 +337,15 @@ class HyperliquidBroker(BrokerAdapter):
             return str(name_to_coin[symbol])
         return str(symbol)
 
+    def _managed_coins(self) -> set[str]:
+        coins: set[str] = set()
+        for symbol in self.instruments:
+            try:
+                coins.add(self._coin(symbol))
+            except Exception:  # noqa: BLE001
+                coins.add(str(symbol))
+        return {c.upper() for c in coins}
+
     def _lookup_cid(self, *, cloid: str | None = None, oid=None) -> str | None:
         if oid is not None:
             cid = self._state.get("oid_to_cid", {}).get(str(oid))
@@ -434,6 +443,8 @@ class HyperliquidBroker(BrokerAdapter):
             if not isinstance(pos, dict):
                 continue
             coin = str(pos.get("coin") or "")
+            if coin.upper() not in self._managed_coins():
+                continue
             qty = _d(pos.get("szi"))
             if not coin or abs(qty) <= _EPS:
                 continue
@@ -460,6 +471,8 @@ class HyperliquidBroker(BrokerAdapter):
             if not isinstance(row, dict):
                 continue
             coin = str(row.get("coin") or "")
+            if coin.upper() not in self._managed_coins():
+                continue
             if symbol is not None and coin != symbol:
                 continue
             oid = row.get("oid")
@@ -641,8 +654,11 @@ class HyperliquidBroker(BrokerAdapter):
             (r for r in payload if isinstance(r, dict)),
             key=lambda r: (_d(r.get("time")), _d(r.get("tid"))),
         )
+        managed = self._managed_coins()
         fills: list[Fill] = []
         for row in rows:
+            if str(row.get("coin") or "").upper() not in managed:
+                continue
             oid = row.get("oid")
             meta_cid = self._lookup_cid(oid=oid)
             cloid = row.get("cloid")
