@@ -1,5 +1,155 @@
 # Remediation Report — Medium-Severity Findings
 
+## Round 2 (branch `fix/medium-remediation`) — 2026-12-18
+
+Source: the two **Medium** findings in the baseline `main` README
+(`git show 9ff7f23:README.md`, "Remaining risks / known limitations"). Scope:
+FIND-1 and FIND-2 only; existing feature work in the working tree carries the
+supporting implementation and regression tests.
+
+| ID | Title | Severity | Status |
+|----|-------|----------|--------|
+| FIND-1 | Serving does not refresh market data; stale/gapped CSV can be traded on indefinitely | Medium | Fixed |
+| FIND-2 | Shared state is not consistently locked; concurrent commands and interrupted promotions race/desync | Medium | Fixed |
+
+---
+
+### FIND-1 — Serving does not refresh market data; stale/gapped CSV can be traded on indefinitely
+
+- **Severity:** Medium (Confirmed; baseline README Medium finding)
+- **Affected:** `kestrel/data.py` (fetch/load/save), `kestrel/live_data.py`
+  (new), `kestrel/config.py` (data config, `data_status`), `kestrel/cli.py`
+  (`init`, `fetch`, `refresh`, `serve`, `run`, `live`, `order`, `status`),
+  `kestrel/monitor.py` (stale-data alerts), `README.md`.
+- **Impact:** `serve` re-read whatever CSV was on disk every cycle without
+  fetching new bars; manual `fetch` was capped at 1000 bars and could include
+  the still-open candle. A long-running `serve` deployment could keep
+  paper-trading, reviewing, and promoting strategies against a stale CSV
+  indefinitely, with no detection of stale data, gaps, duplicate timestamps, or
+  timezone offsets. Condition: any deployment relying on scheduled data, or a
+  manual fetch larger than one exchange page.
+- **Root cause:** No live data loop existed: `cmd_serve`/`_one_cycle` called
+  `load_csv` directly; `fetch_ohlcv` passed `min(limit, 1000)`, did not filter
+  unclosed candles, did not normalize timezone-aware CSV timestamps to UTC, and
+  had no merge/dedupe/gap/freshness validation or fail-closed gate.
+- **Recommended remediation:** Add a `data` config section (source, symbol,
+  interval, refresh_enabled, max_staleness_bars, gap_tolerance_bars,
+  fetch_limit, max_fetch_bars). Implement closed-bar-only fetching with Binance
+  pagination past 1000 bars and Coinbase closed-candle filtering; normalize all
+  timestamps/CSV offsets to UTC; merge/dedupe by timestamp, gap-check the merged
+  series, write CSV atomically, and persist `state/data_status.json`. Refresh at
+  startup and on every serve/run/order cycle when live data is configured or
+  requested, and raise `DataError` subclasses (fail closed) on fetch failure,
+  gaps, stale data, or insufficient bars so `serve --once` exits 1 and cycles do
+  not trade/review/execute against old data. Add `refresh` CLI and stale-data
+  monitoring alerts.
+- **Acceptance criteria:**
+  1. `filter_closed_bars`/fetch functions drop the unclosed candle and return
+     UTC-normalized timestamps; timezone-offset CSV timestamps normalize to UTC.
+  2. Binance fetch paginates past 1000 bars; Coinbase filters unclosed candles.
+  3. Merge dedupes by timestamp; gap detection flags missing bars (with
+     tolerance); freshness assessment rejects stale and unclosed data.
+  4. `serve`/`run`/`order` invoke the gate; stale file source causes
+     `serve --once` to exit 1 without writing ledger/history/execution state;
+     `refresh`/serve cycles update data and status; alerts emit `stale_data`.
+- **Verification (targeted):**
+  `python3 -m pytest tests/test_live_data.py -q -p no:cacheprovider` →
+  **28 passed**.
+- **Residual risk:** Coinbase fallback remains single-page (~350 bars); there is
+  no exchange API auth or rate-limit backoff; synthetic demo data intentionally
+  bypasses the live gate; historical `paper`/`backtest` remain ungated while
+  `serve`/`run`/`order` are gated.
+
+---
+
+### FIND-2 — Shared state is not consistently locked; concurrent commands and interrupted promotions race/desync
+
+- **Severity:** Medium (Confirmed; baseline README Medium finding)
+- **Affected:** `kestrel/config.py` (`state_lock`), `kestrel/cli.py`
+  (`order`, `cancel`, `reconcile`, `live`, `paper`, `mode`, `advance`,
+  `refresh`, `halt`/`resume`/`risk`, `account --sync`, `memory --settle`,
+  `serve` startup, `_one_cycle`), `kestrel/review.py`
+  (`run_review(..., under_lock=True)`), `kestrel/promotion.py` (new),
+  `kestrel/execution.py` (reconciliation recovery), `kestrel/monitor.py`
+  (stuck-lock alerts), `README.md`.
+- **Impact:** Only `review` and `memory --settle` took `state/.lock`; concurrent
+  `paper`, `mode`, `advance`, review, and the new order/live commands could
+  race config/ledger/account/broker files, lose updates, double-place orders, or
+  corrupt state. Promotion wrote config, baseline, decision journal, report,
+  and history as separate steps, so an interruption could leave a promoted
+  config with no journal decision (or stale baseline); a crash after broker
+  order acceptance before local state save could prompt a duplicate order on
+  retry.
+- **Root cause:** Lock acquisition was not applied around the whole order/live
+  cycle; nested review would deadlock if the outer cycle held the lock; there
+  was no durable intent/recovery for multi-file promotions; execution retries
+  relied only on same-process state and did not recover terminal broker orders
+  from fills during reconciliation.
+- **Recommended remediation:** Wrap every state-mutating command and each
+  serve/run cycle in the single-writer lock, with `run_review(..., under_lock=True)`
+  inside the cycle and clean `LockError` handling; add durable
+  `state/promotion_intent.json` with pending/committed status containing the
+  complete planned config, baseline, decision entry, report, and history entry,
+  apply artifacts idempotently (decision deduped by id, history by promotion_id,
+  report overwrite), and run `reconcile_promotions()` on restart paths; retain
+  deterministic client order IDs and broker pre-lookup, complete missing
+  protection after restart, and recover broker fills/terminal orders missing
+  from local state in `ExecutionEngine.reconcile()`.
+- **Acceptance criteria:**
+  1. Holding `state/.lock` blocks `order`, `cancel`, `reconcile`, `live`,
+     `paper`, `mode`, `advance`, and `serve --once` with clean exit 1 and no
+     writes.
+  2. Concurrent identical order intents place exactly one entry fill.
+  3. Promotion interruption before config save, before decision journal, or
+     before history append leaves a pending intent; restart reconciliation
+     completes config/baseline/decision/report/history consistently and
+     idempotently (no duplicate journal/history entries).
+  4. Crash after broker order acceptance does not double-order on restart;
+     reconcile recovers broker-filled orders missing locally.
+- **Verification (targeted):**
+  `python3 -m pytest tests/test_safety.py -q -p no:cacheprovider` →
+  **9 passed**.
+- **Residual risk:** The lock is a single-host O_EXCL lock file with a 2h stale
+  TTL, not a distributed lease; promotion recovery stores the original report
+  path; `recovered_order` is an auto-halt reconciliation mismatch requiring
+  operator `resume`; broker adapters must honor deterministic
+  `client_order_id`/`get_order`/`get_fills`.
+
+---
+
+### Round 2 validation results
+
+Environment: Python 3.14.4, pytest 9.1.1. Branch `fix/medium-remediation` off
+`main` commit `9ff7f23`.
+
+| Check | Command | Result |
+|---|---|---|
+| Baseline full suite (`main` 9ff7f23) | `python3 -m pytest tests/ -q -p no:cacheprovider` | 31 passed / 0 failed / 0 skipped |
+| Fail-first FIND-1 (new test on baseline archive) | `python3 -m pytest tests/test_live_data.py -q -p no:cacheprovider` | collection error: `ImportError: cannot import name 'DataError' from 'kestrel.data'` |
+| Fail-first FIND-2 (new test on baseline archive) | `python3 -m pytest tests/test_safety.py -q -p no:cacheprovider` | collection error: `ModuleNotFoundError: No module named 'kestrel.account'` |
+| Targeted FIND-1 (after fix) | `python3 -m pytest tests/test_live_data.py -q -p no:cacheprovider` | 28 passed / 0 failed |
+| Targeted FIND-2 (after fix) | `python3 -m pytest tests/test_safety.py -q -p no:cacheprovider` | 9 passed / 0 failed |
+| Combined targeted | `python3 -m pytest tests/test_live_data.py tests/test_safety.py -q -p no:cacheprovider` | 37 passed / 0 failed |
+| Full suite (after fix) | `python3 -m pytest tests/ -q -p no:cacheprovider` | **147 passed / 0 failed / 0 skipped / 0 blocked** |
+
+Acceptance criteria: FIND-1 criteria 1–4 covered and **Met** by
+`tests/test_live_data.py` (closed/UTC/pagination/dedupe/gap/freshness and CLI
+fail-closed stale serve tests); FIND-2 criteria 1–4 covered and **Met** by
+`tests/test_safety.py` (lock-blocked cycle commands, concurrent idempotent
+orders, crash-point promotion recovery, broker-accept crash and reconcile
+recovery). Full suite has no regressions vs the 31-passing baseline.
+
+Round 2 outstanding work (out-of-scope discoveries): strict CSV financial
+validation remains High/deferred; Coinbase single-page/live-endpoint rate-limit
+backoff remains; live-state protective orders are not yet routed through the
+execution PaperBroker; legacy `paper --window` ledger remains a compatibility
+log; IP allowlisting is client-side audited and exchange-side configuration is
+still an operator step.
+
+---
+
+# Round 1 (historical) — initial evaluation 2026-12-17
+
 Source: initial evaluation of Kestrel (2026-12-17). Scope: the three **Medium**
 findings (D1, D2, D6). Low/Info findings are recorded under
 [Outstanding work](#outstanding-work) and intentionally left out of this change.

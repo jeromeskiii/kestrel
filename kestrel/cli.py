@@ -6,6 +6,13 @@ import time
 from pathlib import Path
 
 from . import memory
+from .account import (
+    AccountError,
+    account_summary,
+    load_account,
+    sync_account_from_broker,
+)
+from .broker import BrokerError
 from .config import (
     ConfigError,
     LockError,
@@ -15,11 +22,13 @@ from .config import (
     load_config,
     lock_info,
     save_baseline,
+    save_config,
     set_mode,
     state_lock,
     state_paths,
 )
 from .data import (
+    DataError,
     extend_synthetic,
     fetch_ohlcv,
     generate_synthetic,
@@ -27,12 +36,96 @@ from .data import (
     save_bars_csv,
     split_indices,
 )
+from .execution import ExecutionError, build_engine, load_execution_state
 from .ledger import append_trades, ledger_summary, load_ledger
+from .live_data import (
+    load_data_status,
+    prepare_data_for_cycle,
+    refresh_market_data,
+)
+from .live_state import (
+    LivePositionStateMachine,
+    LiveStateError,
+    live_state_summary,
+    load_live_state,
+)
+from .monitor import (
+    check_lock_stuck,
+    load_alerts,
+    run_monitor,
+)
+from .promotion import load_promotion_intent, reconcile_promotions
 from .review import backtest_window, compute_baseline, run_review
+from .risk import (
+    RiskError,
+    clear_halts,
+    evaluate_risk,
+    risk_status,
+    set_manual_halt,
+)
+from .security import (
+    SecurityError,
+    parse_ip_allowlist,
+    security_audit,
+)
+from .venue import (
+    VENUE_FEE_SCHEDULES,
+    apply_venue_config,
+    validate_market_config,
+)
 
 
 def _add_state(p: argparse.ArgumentParser) -> None:
     p.add_argument("--state", default="state", help="state directory (default: state)")
+
+
+def _add_data_options(p: argparse.ArgumentParser, *, allow_refresh_flag: bool = True) -> None:
+    if allow_refresh_flag:
+        p.add_argument(
+            "--refresh",
+            action="store_true",
+            help="fetch closed bars from the exchange before each cycle",
+        )
+    p.add_argument("--source", choices=["binance", "coinbase"], help="live data source override")
+    p.add_argument("--symbol", help="live data symbol override")
+    p.add_argument("--interval", help="live data interval override")
+    p.add_argument(
+        "--max-staleness-bars",
+        type=float,
+        help="fail closed when the latest closed bar is older than this many bars",
+    )
+
+
+def _sync_account_broker(state_dir, cfg: dict, adapter, bars=None) -> dict:
+    marks = {}
+    ts = None
+    if bars:
+        cfg_data = cfg.get("data", {}) or {}
+        cfg_exec = cfg.get("execution", {}) or {}
+        symbol = str(
+            cfg_data.get("symbol") or cfg_exec.get("symbol") or "BTCUSDT"
+        ).upper()
+        marks[symbol] = float(bars[-1].close)
+        ts = bars[-1].ts.strftime("%Y-%m-%d %H:%M:%S")
+    return sync_account_from_broker(
+        state_dir, cfg, adapter, ts=ts, marks=marks
+    )
+
+
+def _apply_data_overrides(cfg: dict, args) -> None:
+    data = cfg.setdefault("data", {})
+    if getattr(args, "symbol", None):
+        data["symbol"] = args.symbol
+    if getattr(args, "interval", None):
+        data["interval"] = args.interval
+    if getattr(args, "source", None):
+        data["source"] = args.source
+    if getattr(args, "max_staleness_bars", None) is not None:
+        data["max_staleness_bars"] = args.max_staleness_bars
+    if getattr(args, "refresh", False):
+        data["refresh_enabled"] = True
+        if str(data.get("source", "synthetic")).lower() == "synthetic":
+            data["source"] = "binance"
 
 
 def cmd_init(args) -> int:
@@ -57,15 +150,92 @@ def cmd_init(args) -> int:
     bars = load_csv(data_path)
     split_indices(len(bars))
 
-    cfg = init_state(
-        state_dir, data_path, initial_capital=args.capital, force=args.force
+    venue_name = args.venue or "retail_conservative"
+    venue_schedule = VENUE_FEE_SCHEDULES.get(venue_name)
+    if venue_schedule is None:
+        print(f"error: unknown venue {venue_name!r}")
+        return 1
+    if args.allow_short and venue_schedule["market_type"] == "spot":
+        print(
+            "error: --allow-short requires a futures/margin venue "
+            "(e.g. --venue binance_usdm or --venue retail_futures); spot is long-only"
+        )
+        return 1
+
+    allowlist = []
+    if args.ip_allowlist:
+        try:
+            parse_ip_allowlist(args.ip_allowlist)
+        except SecurityError as exc:
+            print(f"error: {exc}")
+            return 1
+        allowlist = [
+            part.strip()
+            for part in str(args.ip_allowlist).split(",")
+            if part.strip()
+        ]
+
+    source = args.source or ("file" if args.data else "synthetic")
+    data_overrides: dict = {}
+    if args.symbol:
+        data_overrides["symbol"] = args.symbol
+    if args.interval:
+        data_overrides["interval"] = args.interval
+    if args.max_staleness_bars is not None:
+        data_overrides["max_staleness_bars"] = args.max_staleness_bars
+    if args.refresh or source in ("binance", "coinbase"):
+        data_overrides["refresh_enabled"] = True
+
+    capital = (
+        args.capital
+        if args.capital is not None
+        else (100.0 if args.tiny else 10000.0)
     )
+    cfg = init_state(
+        state_dir,
+        data_path,
+        initial_capital=capital,
+        force=args.force,
+        data_source=source,
+        data_overrides=data_overrides,
+    )
+    apply_venue_config(cfg, venue_name)
+    if args.allow_short:
+        cfg["params"]["allow_short"] = True
+    if args.tiny:
+        cfg["risk"].update(
+            {
+                "max_position_notional": 25.0,
+                "max_daily_loss_pct": 2.0,
+                "max_orders_per_day": 3,
+                "max_drawdown_pct": 5.0,
+                "failure_floor_pct": -5.0,
+            }
+        )
+    if allowlist:
+        cfg["security"]["ip_allowlist"] = allowlist
+    if args.api_key_source:
+        cfg["security"]["api_key_source"] = args.api_key_source
+    validate_market_config(cfg)
+    save_config(state_dir, cfg)
     baseline = compute_baseline(cfg, bars)
     save_baseline(state_dir, baseline)
 
     print("Initialized self-improving trading agent.")
     print(f"  state:      {paths['state'].resolve()}")
-    print(f"  data:       {cfg['data_path']} ({len(bars)} bars)")
+    print(f"  data:       {cfg['data_path']} ({len(bars)} bars) source={cfg['data']['source']}")
+    print(
+        f"  security:   key_source={cfg['security']['api_key_source']} "
+        f"trade_only={cfg['security']['trade_only']} "
+        f"withdrawal={cfg['security']['withdrawal_enabled']} "
+        f"ip_allowlist={cfg['security']['ip_allowlist']}"
+    )
+    print(
+        f"  venue:      {venue_name} ({cfg['execution']['market_type']}, "
+        f"allow_short={cfg['params']['allow_short']}, "
+        f"fee={cfg['costs']['fee_bps']} bps, "
+        f"funding={cfg['execution']['funding_bps_per_day']} bps/day)"
+    )
     print(f"  mode:       {cfg['mode']} (manual gate before any strategy write)")
     print(f"  goals:      {json.dumps(cfg['goals'])}")
     print(f"  params:     {json.dumps(cfg['params'])}")
@@ -77,12 +247,133 @@ def cmd_init(args) -> int:
 
 def cmd_fetch(args) -> int:
     try:
-        bars = fetch_ohlcv(args.symbol, args.interval, args.limit)
+        bars = fetch_ohlcv(
+            args.symbol,
+            args.interval,
+            args.limit,
+            closed_only=True,
+            source=getattr(args, "source", "auto"),
+        )
     except Exception as exc:  # noqa: BLE001
         print(f"fetch failed: {exc}")
         return 1
     save_bars_csv(bars, args.out)
-    print(f"fetched {len(bars)} bars ({args.symbol} {args.interval}) -> {args.out}")
+    print(
+        f"fetched {len(bars)} closed bars ({args.symbol} {args.interval}) -> {args.out}"
+    )
+    return 0
+
+
+def cmd_refresh(args) -> int:
+    with state_lock(args.state):
+        reconcile_promotions(args.state)
+        cfg = load_config(args.state)
+        _apply_data_overrides(cfg, args)
+        report = refresh_market_data(args.state, cfg)
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        freshness = report.get("freshness") or {}
+        print(
+            f"refresh: ok={report['ok']} source={report['source']} "
+            f"symbol={report['symbol']} interval={report['interval']} "
+            f"bars={report['bars']} added={report['added']} "
+            f"duplicates={report['duplicates']} "
+            f"dropped_unclosed={report['dropped_unclosed']} "
+            f"gaps={len(report['gaps'])} fresh={freshness.get('fresh')}"
+        )
+    return 0
+
+
+def cmd_live(args) -> int:
+    return _locked_cycle(args.state, _cmd_live_locked, args)
+
+
+def _cmd_live_locked(args) -> int:
+    cfg = load_config(args.state)
+    if any(
+        getattr(args, name, None) is not None
+        for name in ("symbol", "interval", "source", "max_staleness_bars")
+    ) or getattr(args, "refresh", False):
+        _apply_data_overrides(cfg, args)
+    prepared = prepare_data_for_cycle(args.state, cfg)
+    bars = prepared["bars"]
+    machine = LivePositionStateMachine(args.state, cfg)
+    res = machine.advance(bars, bootstrap=args.bootstrap)
+    state = res["state"]
+    out = {
+        "processed_bars": res["processed_bars"],
+        "bars_available": res["bars_available"],
+        "new_trades": res["new_trades"],
+        "actions": res["actions"],
+        "last_processed_bar_ts": res["last_processed_bar_ts"],
+        "position": state.get("position"),
+        "entry_price": (
+            state.get("position") or {}
+        ).get("entry_price"),
+        "open_orders": state.get("open_orders", []),
+        "cash": state.get("cash"),
+        "equity": state.get("equity"),
+        "account": account_summary(
+            args.state, initial_capital=float(cfg["initial_capital"])
+        ),
+        "risk": res.get("risk") or risk_status(args.state, cfg),
+    }
+    if args.json:
+        print(json.dumps(out, indent=2))
+    else:
+        pos = out["position"]
+        pos_str = (
+            f"{pos['side']} {pos['units']} @ {pos['entry_price']}"
+            if pos
+            else "flat"
+        )
+        print(
+            f"live: processed_bars={out['processed_bars']} "
+            f"new_trades={out['new_trades']} "
+            f"actions={out['actions'] or ['none']} "
+            f"position={pos_str} equity={out['equity']} "
+            f"open_orders={len(out['open_orders'])} "
+            f"last_bar={out['last_processed_bar_ts']}"
+        )
+    return 0
+
+
+def cmd_position(args) -> int:
+    state = load_live_state(args.state)
+    if state is None:
+        if args.json:
+            print(json.dumps(None, indent=2))
+        else:
+            print("no live position state yet")
+        return 0
+    if args.json:
+        print(json.dumps(state, indent=2))
+        return 0
+    summary = live_state_summary(args.state)
+    pos = summary["position"]
+    if pos is not None:
+        print(
+            f"position: {pos['side']} {pos['units']} @ {pos['entry_price']} "
+            f"(entry {pos['entry_time']})"
+        )
+    else:
+        print("position: flat")
+    print(
+        f"equity: {summary['equity']} | cash: {summary['cash']} "
+        f"| unrealized: {summary['unrealized_pnl']} "
+        f"| realized: {summary['realized_pnl']}"
+    )
+    print(f"open_orders: {len(summary['open_orders'])}")
+    for order in summary["open_orders"]:
+        print(
+            f"  - {order['purpose']} {order['side']} {order['quantity']} "
+            f"@ {order['price']} ({order['status']})"
+        )
+    print(
+        f"last_processed_bar_ts: {summary['last_processed_bar_ts']} "
+        f"| last_action: {summary['last_action']}"
+    )
     return 0
 
 
@@ -99,12 +390,14 @@ def cmd_backtest(args) -> int:
 
 
 def cmd_paper(args) -> int:
-    cfg = load_config(args.state)
-    bars = load_csv(cfg["data_path"])
-    res = backtest_window(cfg, bars, args.window)
-    new_count = append_trades(args.state, res.trades)
-    rows = load_ledger(args.state)
-    summary = ledger_summary(rows, float(cfg["initial_capital"]))
+    with state_lock(args.state):
+        reconcile_promotions(args.state)
+        cfg = load_config(args.state)
+        bars = load_csv(cfg["data_path"])
+        res = backtest_window(cfg, bars, args.window)
+        new_count = append_trades(args.state, res.trades)
+        rows = load_ledger(args.state)
+        summary = ledger_summary(rows, float(cfg["initial_capital"]))
     print(
         f"paper run: window={args.window} new_trades={new_count} "
         f"ledger_trades={summary['trades']}"
@@ -113,12 +406,304 @@ def cmd_paper(args) -> int:
     return 0
 
 
+def cmd_security_check(args) -> int:
+    cfg = load_config(args.state)
+    audit = security_audit(cfg, require_credentials=bool(args.require_keys))
+    if not audit["ok"]:
+        from .monitor import emit_alert
+
+        emit_alert(
+            args.state,
+            cfg,
+            "security_issue",
+            "security check failed: " + "; ".join(audit["issues"]),
+            severity="critical",
+            details={"issues": audit["issues"]},
+        )
+    if args.json:
+        print(json.dumps(audit, indent=2))
+    else:
+        print(
+            f"security: ok={audit['ok']} issues={len(audit['issues'])} "
+            f"trade_only={audit['security']['trade_only']} "
+            f"withdrawal={audit['security']['withdrawal_enabled']} "
+            f"key_source={audit['security']['api_key_source']} "
+            f"ip_allowlist_entries={audit['security']['ip_allowlist_entries']} "
+            f"credentials_present={audit['credentials'].get('present', False)}"
+        )
+        for issue in audit["issues"]:
+            print(f"  - {issue}")
+    return 0 if audit["ok"] else 1
+
+
+def cmd_monitor(args) -> int:
+    cfg = load_config(args.state)
+    report = run_monitor(args.state, cfg)
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        print(
+            f"monitor: ok={report['ok']} alerts={report['alerts_count']} "
+            f"checked_at={report['checked_at']}"
+        )
+        for check in report["checks"]:
+            print(f"  - {check.get('name')}: ok={check.get('ok')}")
+    return 0 if report["ok"] else 1
+
+
+def cmd_alerts(args) -> int:
+    alerts = load_alerts(args.state, limit=args.limit)
+    if args.json:
+        print(json.dumps(alerts, indent=2))
+    elif not alerts:
+        print("no alerts")
+    else:
+        for alert in alerts:
+            print(
+                f"{alert.get('ts')} [{alert.get('severity')}] "
+                f"{alert.get('type')}: {alert.get('message')}"
+            )
+    return 0
+
+
+def cmd_halt(args) -> int:
+    with state_lock(args.state):
+        reconcile_promotions(args.state)
+        info = set_manual_halt(args.state, args.reason)
+    print(
+        f"trading HALTED (manual): {info.get('reason')} at {info.get('at')} "
+        f"[{info.get('path')}]"
+    )
+    return 0
+
+
+def cmd_resume(args) -> int:
+    with state_lock(args.state):
+        reconcile_promotions(args.state)
+        clear_halts(args.state)
+        status = risk_status(args.state, load_config(args.state))
+    print(f"trading resumed: halted={status['halted']}")
+    return 0
+
+
+def cmd_risk(args) -> int:
+    with state_lock(args.state):
+        reconcile_promotions(args.state)
+        cfg = load_config(args.state)
+        report = evaluate_risk(args.state, cfg)
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        reasons = "; ".join(
+            f"{r.get('type')}: {r.get('detail', '')}"
+            for r in report.get("reasons", [])
+            if isinstance(r, dict)
+        )
+        daily = report.get("daily") or {}
+        print(
+            f"risk: halted={report['halted']} manual={report['manual_halt']} "
+            f"reasons={reasons or 'none'} "
+            f"equity=${report.get('equity')} "
+            f"total_return={report.get('total_return_pct')}% "
+            f"drawdown={report.get('drawdown_pct')}% "
+            f"daily_pnl={daily.get('daily_pnl_pct', 0)}% "
+            f"orders_today={daily.get('orders', 0)}"
+        )
+    return 0
+
+
+def _alert_lock_if_stuck(state_dir) -> None:
+    try:
+        cfg = load_config(state_dir)
+    except Exception:  # noqa: BLE001
+        cfg = {}
+    try:
+        check_lock_stuck(state_dir, cfg)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _locked_cycle(state_dir, fn, *args, **kwargs):
+    with state_lock(state_dir):
+        reconcile_promotions(state_dir)
+        return fn(*args, **kwargs)
+
+
+def cmd_account(args) -> int:
+    if getattr(args, "sync", False):
+        with state_lock(args.state):
+            reconcile_promotions(args.state)
+            return _cmd_account_impl(args)
+    return _cmd_account_impl(args)
+
+
+def _cmd_account_impl(args) -> int:
+    cfg = load_config(args.state)
+    if getattr(args, "sync", False):
+        engine = build_engine(args.state, cfg)
+        bars = (
+            load_csv(cfg["data_path"])
+            if Path(cfg["data_path"]).exists()
+            else None
+        )
+        if bars:
+            _sync_account_broker(args.state, cfg, engine.adapter, bars=bars)
+        else:
+            sync_account_from_broker(args.state, cfg, engine.adapter)
+    summary = account_summary(
+        args.state, initial_capital=float(cfg["initial_capital"])
+    )
+    account = load_account(args.state)
+    if args.json:
+        print(json.dumps({"summary": summary, "account": account}, indent=2))
+    else:
+        print(
+            f"account: fills={summary['fills']} trades={summary['trades']} "
+            f"equity=${summary['equity']} cash=${summary['cash']} "
+            f"net_pnl=${summary['net_pnl']} "
+            f"total_return={summary['total_return_pct']}% "
+            f"30d={summary['return_last_30d_pct']}% "
+            f"sharpe={summary['sharpe']} max_dd={summary['max_drawdown_pct']}%"
+        )
+        for sym, pos in sorted((summary.get("positions") or {}).items()):
+            print(
+                f"  position {sym}: {pos['quantity']} @ {pos['avg_price']} "
+                f"mark={pos['mark_price']} unrealized={pos['unrealized_pnl']}"
+            )
+    return 0
+
+
+def cmd_order(args) -> int:
+    return _locked_cycle(args.state, _cmd_order_locked, args)
+
+
+def _cmd_order_locked(args) -> int:
+    cfg = load_config(args.state)
+    if args.order_type == "limit" and args.price is None:
+        print("error: --price is required for --type limit")
+        return 1
+    if args.order_type == "market" and args.price is not None:
+        print("error: --price is only valid for --type limit")
+        return 1
+    data_cfg = cfg.get("data", {}) or {}
+    needs_data_gate = (
+        Path(cfg["data_path"]).exists()
+        or str(data_cfg.get("source", "synthetic")).lower() != "synthetic"
+        or bool(data_cfg.get("refresh_enabled", False))
+    )
+    if needs_data_gate:
+        prepared = prepare_data_for_cycle(args.state, cfg)
+        bars = prepared["bars"]
+    else:
+        bars = None
+    engine = build_engine(args.state, cfg)
+    symbol = args.symbol or cfg.get("execution", {}).get("symbol", "BTCUSDT")
+    used_mark = args.mark_price
+    if hasattr(engine.adapter, "set_market_price"):
+        mark = args.mark_price
+        if mark is None and bars:
+            mark = float(bars[-1].close)
+        if mark is not None:
+            engine.adapter.set_market_price(symbol, mark)
+            used_mark = mark
+    engine.start()
+    result = engine.place_bracket(
+        symbol=symbol,
+        side=args.side,
+        quantity=args.qty,
+        entry_type=args.order_type,
+        price=args.price,
+        stop_loss=args.stop_loss,
+        take_profit=args.take_profit,
+        intent_key=args.intent_key,
+    )
+    sync_marks = {}
+    if used_mark is not None:
+        sync_marks[symbol] = float(used_mark)
+    sync_account_from_broker(
+        args.state,
+        cfg,
+        engine.adapter,
+        ts=(bars[-1].ts.strftime("%Y-%m-%d %H:%M:%S") if bars else None),
+        marks=sync_marks,
+    )
+    evaluate_risk(args.state, cfg)
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        entry = result["entry"]
+        print(
+            f"order: status={result['status']} "
+            f"filled={entry['filled_qty']}/{entry['quantity']} "
+            f"entry={entry['client_order_id']} "
+            f"protection={result['protection_status']}"
+        )
+        if entry.get("reject_reason"):
+            print(f"  reject_reason: {entry['reject_reason']}")
+        for key in ("stop_loss", "take_profit"):
+            order = result.get(key)
+            if order:
+                print(
+                    f"  {key}: {order['client_order_id']} "
+                    f"status={order['status']} price={order['price']}"
+                )
+        for err in result.get("errors", []):
+            print(f"  error: {err}")
+    return 0 if result["ok"] else 1
+
+
+def cmd_cancel(args) -> int:
+    return _locked_cycle(args.state, _cmd_cancel_locked, args)
+
+
+def _cmd_cancel_locked(args) -> int:
+    cfg = load_config(args.state)
+    engine = build_engine(args.state, cfg)
+    engine.reconcile()
+    order = engine.cancel_order(args.client_order_id)
+    if args.json:
+        print(json.dumps(order.to_dict(), indent=2))
+    else:
+        print(
+            f"cancel: {order.client_order_id} status={order.status} "
+            f"filled={order.filled_qty}/{order.quantity}"
+        )
+    return 0
+
+
+def cmd_reconcile(args) -> int:
+    return _locked_cycle(args.state, _cmd_reconcile_locked, args)
+
+
+def _cmd_reconcile_locked(args) -> int:
+    cfg = load_config(args.state)
+    engine = build_engine(args.state, cfg)
+    report = engine.reconcile()
+    sync_account_from_broker(args.state, cfg, engine.adapter)
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        print(
+            f"reconcile: ok={report['ok']} positions={len(report['positions'])} "
+            f"open_orders={len(report['open_orders'])} "
+            f"discrepancies={len(report['discrepancies'])} "
+            f"unprotected={len(report['unprotected_positions'])}"
+        )
+        for disc in report["discrepancies"]:
+            print(f"  - {disc['type']}: {json.dumps(disc)}")
+        for item in report["unprotected_positions"]:
+            print(f"  - unprotected: {json.dumps(item)}")
+    return 0
+
+
 def cmd_advance(args) -> int:
     """Append synthetic future bars to the configured CSV (demo helper)."""
-    cfg = load_config(args.state)
-    bars = load_csv(cfg["data_path"])
-    extended = extend_synthetic(bars, args.bars, seed=args.seed)
-    save_bars_csv(extended, cfg["data_path"])
+    with state_lock(args.state):
+        reconcile_promotions(args.state)
+        cfg = load_config(args.state)
+        bars = load_csv(cfg["data_path"])
+        extended = extend_synthetic(bars, args.bars, seed=args.seed)
+        save_bars_csv(extended, cfg["data_path"])
     print(f"appended {args.bars} synthetic bars -> {cfg['data_path']} ({len(extended)} bars)")
     return 0
 
@@ -130,6 +715,7 @@ def cmd_memory(args) -> int:
     settled = []
     if args.settle:
         with state_lock(state_dir, force=args.force_unlock):
+            reconcile_promotions(state_dir)
             settled = memory.settle_due(state_dir, bars, cfg, use_llm=args.llm)
     dataset = Path(cfg["data_path"]).name
     summary = memory.memory_summary(state_dir, dataset, latest_idx=len(bars) - 1)
@@ -149,11 +735,24 @@ def cmd_memory(args) -> int:
 
 
 def cmd_status(args) -> int:
+    p = state_paths(args.state)["promotion_intent"]
+    if p.exists():
+        intent = load_promotion_intent(args.state)
+        if intent and intent.get("status") == "pending":
+            with state_lock(args.state):
+                reconcile_promotions(args.state)
     cfg = load_config(args.state)
     bars = load_csv(cfg["data_path"])
     baseline = load_baseline(args.state)
     rows = load_ledger(args.state)
     summary = ledger_summary(rows, float(cfg["initial_capital"]))
+    exec_state = load_execution_state(args.state)
+    open_exec_orders = [
+        o for o in exec_state.get("orders", {}).values()
+        if o.get("status") in ("open", "partially_filled")
+    ]
+    last_reconcile = exec_state.get("last_reconcile")
+    promotion_intent = load_promotion_intent(args.state)
     out = {
         "state_dir": str(Path(args.state).resolve()),
         "mode": cfg["mode"],
@@ -161,9 +760,53 @@ def cmd_status(args) -> int:
         "params": cfg["params"],
         "goals": cfg["goals"],
         "costs": cfg["costs"],
-        "data": {"path": cfg["data_path"], "bars": len(bars)},
+        "data": {
+            "path": cfg["data_path"],
+            "bars": len(bars),
+            "source": cfg.get("data", {}).get("source"),
+            "symbol": cfg.get("data", {}).get("symbol"),
+            "interval": cfg.get("data", {}).get("interval"),
+            "refresh_enabled": cfg.get("data", {}).get("refresh_enabled"),
+        },
+        "venue": {
+            "name": cfg.get("execution", {}).get("venue"),
+            "market_type": cfg.get("execution", {}).get("market_type", "spot"),
+            "allow_short": bool(cfg.get("params", {}).get("allow_short", False)),
+            "funding_bps_per_day": cfg.get("execution", {}).get(
+                "funding_bps_per_day", 0.0
+            ),
+        },
+        "data_status": load_data_status(args.state),
+        "security": security_audit(cfg),
+        "ops": {"alerts_count": len(load_alerts(args.state))},
+        "promotion": (
+            {
+                "status": promotion_intent.get("status"),
+                "id": promotion_intent.get("id"),
+                "review_no": promotion_intent.get("review_no"),
+                "committed_at": promotion_intent.get("committed_at"),
+            }
+            if isinstance(promotion_intent, dict)
+            else None
+        ),
+        "live": live_state_summary(args.state),
+        "risk": risk_status(args.state, cfg),
+        "account": account_summary(
+            args.state, initial_capital=float(cfg["initial_capital"])
+        ),
         "baseline": baseline,
         "ledger": summary,
+        "execution": {
+            "broker": cfg.get("execution", {}).get("broker", "paper"),
+            "positions": exec_state.get("positions", {}),
+            "balances": exec_state.get("balances", {}),
+            "open_orders": len(open_exec_orders),
+            "last_reconcile_at": (
+                last_reconcile.get("reconciled_at")
+                if isinstance(last_reconcile, dict)
+                else None
+            ),
+        },
         "lock": lock_info(args.state),
     }
     print(json.dumps(out, indent=2))
@@ -171,7 +814,9 @@ def cmd_status(args) -> int:
 
 
 def cmd_mode(args) -> int:
-    cfg = set_mode(args.state, args.mode)
+    with state_lock(args.state):
+        reconcile_promotions(args.state)
+        cfg = set_mode(args.state, args.mode)
     if args.mode == "write":
         print(
             "mode set to write. The next `review` may change ONE parameter and update "
@@ -190,6 +835,24 @@ def cmd_review(args) -> int:
         print(f"error: {exc}")
         return 1
     print(f"review #{res['review_no']}: {res['decision']}")
+    if res.get("risk", {}).get("halted"):
+        print(
+            "  risk: HALTED — "
+            + ", ".join(
+                str(r.get("type"))
+                for r in res["risk"].get("reasons", [])
+                if isinstance(r, dict)
+            )
+        )
+    live = res.get("live_account")
+    if live:
+        print(
+            f"  live account: fills={live.get('fills', 0)} "
+            f"equity=${live.get('equity', 0)} net_pnl=${live.get('net_pnl', 0)} "
+            f"30d={live.get('return_last_30d_pct', 0)}% "
+            f"sharpe={live.get('sharpe', 0)} "
+            f"max_dd={live.get('max_drawdown_pct', 0)}%"
+        )
     if res.get("settled"):
         print(f"  settled: {[o['decision'] for o in res['settled']]}")
     if res.get("decision_id"):
@@ -206,26 +869,102 @@ def cmd_review(args) -> int:
     return 0
 
 
-def _one_cycle(state_dir, window: str, use_llm: bool) -> None:
+def _one_cycle(
+    state_dir,
+    window: str,
+    use_llm: bool,
+    data_options=None,
+    *,
+    skip_data_gate: bool = False,
+    now=None,
+    fetch_fn=None,
+) -> None:
+    with state_lock(state_dir):
+        reconcile_promotions(state_dir)
+        _one_cycle_locked(
+            state_dir,
+            window,
+            use_llm,
+            data_options=data_options,
+            skip_data_gate=skip_data_gate,
+            now=now,
+            fetch_fn=fetch_fn,
+        )
+
+
+def _one_cycle_locked(
+    state_dir,
+    window: str,
+    use_llm: bool,
+    data_options=None,
+    *,
+    skip_data_gate: bool = False,
+    now=None,
+    fetch_fn=None,
+) -> None:
     cfg = load_config(state_dir)
-    bars = load_csv(cfg["data_path"])
-    res = backtest_window(cfg, bars, window)
-    new_count = append_trades(state_dir, res.trades)
-    rows = load_ledger(state_dir)
-    summary = ledger_summary(rows, float(cfg["initial_capital"]))
+    if data_options is not None:
+        _apply_data_overrides(cfg, data_options)
+    if skip_data_gate:
+        bars = load_csv(cfg["data_path"])
+    else:
+        prepared = prepare_data_for_cycle(state_dir, cfg, now=now, fetch_fn=fetch_fn)
+        bars = prepared["bars"]
+        report = prepared["report"]
+        if not report.get("skipped"):
+            freshness = report.get("freshness") or {}
+            print(
+                f"data: ok={report.get('ok')} source={report.get('source')} "
+                f"bars={len(bars)} fresh={freshness.get('fresh')} "
+                f"added={report.get('added', 0)} "
+                f"gaps={len(report.get('gaps', []))}"
+            )
+    engine = build_engine(state_dir, cfg, bars=bars)
+    rep = engine.start()
     print(
-        f"paper: window={window} new_trades={new_count} ledger_trades={summary['trades']} "
-        f"net_pnl={summary['net_pnl']}"
+        f"reconcile: ok={rep['ok']} positions={len(rep['positions'])} "
+        f"open_orders={len(rep['open_orders'])} "
+        f"discrepancies={len(rep['discrepancies'])}"
     )
-    rev = run_review(state_dir, use_llm=use_llm)
+    _sync_account_broker(state_dir, cfg, engine.adapter, bars=bars)
+    machine = LivePositionStateMachine(state_dir, cfg)
+    live_res = machine.advance(bars, now=now, bootstrap="latest")
+    live_state = live_res["state"]
+    pos = live_state.get("position")
+    pos_str = (
+        f"{pos['side']} {pos['units']} @ {pos['entry_price']}"
+        if pos
+        else "flat"
+    )
+    print(
+        f"live: processed_bars={live_res['processed_bars']} "
+        f"new_trades={live_res['new_trades']} "
+        f"actions={live_res['actions'] or ['none']} "
+        f"position={pos_str} equity={live_state.get('equity')} "
+        f"open_orders={len(live_state.get('open_orders', []))} "
+        f"last_bar={live_state.get('last_processed_bar_ts')}"
+    )
+    if live_res.get("processed_bars", 0) == 0:
+        risk_now = evaluate_risk(state_dir, cfg, now=now)
+    else:
+        risk_now = live_res.get("risk") or risk_status(state_dir, cfg)
+    print(
+        f"risk: halted={risk_now.get('halted')} "
+        f"reasons={[r.get('type') for r in risk_now.get('reasons', []) if isinstance(r, dict)]}"
+    )
+    rev = run_review(state_dir, use_llm=use_llm, under_lock=True)
     print(f"review #{rev['review_no']}: {rev['decision']} -> {rev['report']}")
 
 
 def cmd_run(args) -> int:
     for i in range(args.cycles):
         try:
-            _one_cycle(args.state, args.window, args.llm)
+            _one_cycle(args.state, args.window, args.llm, data_options=args)
         except LockError as exc:
+            _alert_lock_if_stuck(args.state)
+            print(f"error: {exc}")
+            return 1
+        except (DataError, LiveStateError) as exc:
             print(f"error: {exc}")
             return 1
         if args.sleep_seconds and i < args.cycles - 1:
@@ -236,14 +975,59 @@ def cmd_run(args) -> int:
 def cmd_serve(args) -> int:
     interval = float(args.interval_hours) * 3600.0
     cycle = 0
+    startup_prepared = False
+    try:
+        with state_lock(args.state):
+            reconcile_promotions(args.state)
+            cfg = load_config(args.state)
+            _apply_data_overrides(cfg, args)
+            prepared = prepare_data_for_cycle(args.state, cfg)
+            bars = prepared["bars"]
+            report = prepared["report"]
+            if not report.get("skipped"):
+                freshness = report.get("freshness") or {}
+                print(
+                    f"startup data: ok={report.get('ok')} source={report.get('source')} "
+                    f"bars={len(bars)} fresh={freshness.get('fresh')} "
+                    f"added={report.get('added', 0)} "
+                    f"gaps={len(report.get('gaps', []))}",
+                    flush=True,
+                )
+            startup_prepared = True
+            rep = build_engine(args.state, cfg, bars=bars).start()
+            print(
+                f"startup reconcile: ok={rep['ok']} positions={len(rep['positions'])} "
+                f"open_orders={len(rep['open_orders'])} "
+                f"discrepancies={len(rep['discrepancies'])}",
+                flush=True,
+            )
+    except (ConfigError, DataError, LockError) as exc:
+        if isinstance(exc, LockError):
+            _alert_lock_if_stuck(args.state)
+        print(f"error: {exc}", flush=True)
+        return 1
     try:
         while True:
             cycle += 1
             print(f"=== serve cycle {cycle} ===", flush=True)
             try:
-                _one_cycle(args.state, args.window, args.llm)
+                _one_cycle(
+                    args.state,
+                    args.window,
+                    args.llm,
+                    data_options=args,
+                    skip_data_gate=(cycle == 1 and startup_prepared),
+                )
             except LockError as exc:
+                _alert_lock_if_stuck(args.state)
                 print(f"cycle error: {exc}", flush=True)
+            except DataError as exc:
+                print(f"cycle error (data): {exc}", flush=True)
+                if args.once:
+                    return 1
+            except LiveStateError as exc:
+                print(f"error: {exc}", flush=True)
+                return 1
             except ConfigError as exc:
                 print(f"error: {exc}", flush=True)
                 return 1
@@ -301,16 +1085,113 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--data", help="CSV file with timestamp,open,high,low,close,volume")
     p.add_argument("--bars", type=int, default=2600, help="synthetic bars (default 2600)")
     p.add_argument("--seed", type=int, default=42)
-    p.add_argument("--capital", type=float, default=10000.0)
+    p.add_argument("--capital", type=float, default=None)
     p.add_argument("--force", action="store_true")
+    p.add_argument(
+        "--tiny",
+        action="store_true",
+        help="start with tiny capital ($100) and tight risk caps",
+    )
+    p.add_argument(
+        "--ip-allowlist",
+        help="comma-separated CIDRs allowed for API/control IP allowlist",
+    )
+    p.add_argument(
+        "--api-key-source",
+        choices=["env", "keychain"],
+        help="where API keys live (never in config)",
+    )
+    p.add_argument("--source", choices=["synthetic", "file", "binance", "coinbase"])
+    p.add_argument(
+        "--venue",
+        choices=sorted(VENUE_FEE_SCHEDULES),
+        help="venue fee/market profile (default retail_conservative)",
+    )
+    p.add_argument(
+        "--allow-short",
+        action="store_true",
+        help="enable shorting (futures/margin venues only)",
+    )
+    p.add_argument("--symbol", help="live data symbol (default BTCUSDT)")
+    p.add_argument("--interval", help="live data interval (default 1d)")
+    p.add_argument("--refresh", action="store_true", help="enable scheduled live data refresh")
+    p.add_argument(
+        "--max-staleness-bars",
+        type=float,
+        help="fail closed when the latest closed bar is older than this many bars",
+    )
     p.set_defaults(func=cmd_init)
 
-    p = sub.add_parser("fetch", help="fetch public Binance klines to CSV")
+    p = sub.add_parser("fetch", help="fetch closed public klines to CSV")
     p.add_argument("symbol", nargs="?", default="BTCUSDT")
     p.add_argument("--interval", default="1d")
     p.add_argument("--limit", type=int, default=1000)
     p.add_argument("--out", default="data/fetched.csv")
+    p.add_argument("--source", choices=["auto", "binance", "coinbase"], default="auto")
     p.set_defaults(func=cmd_fetch)
+
+    p = sub.add_parser("refresh", help="refresh state CSV from live exchange data")
+    _add_state(p)
+    _add_data_options(p, allow_refresh_flag=False)
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_refresh)
+
+    p = sub.add_parser("account", help="show continuous fill-based account P&L/metrics")
+    _add_state(p)
+    p.add_argument("--sync", action="store_true", help="ingest pending broker fills first")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_account)
+
+    p = sub.add_parser(
+        "security-check", help="audit secret handling, trade-only permissions, IP allowlist, launch caps"
+    )
+    _add_state(p)
+    p.add_argument(
+        "--require-keys",
+        action="store_true",
+        help="also require API credentials in the configured secret source",
+    )
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_security_check)
+
+    p = sub.add_parser(
+        "monitor", help="check stale data, stuck lock, drawdown breach, and order errors; emit alerts"
+    )
+    _add_state(p)
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_monitor)
+
+    p = sub.add_parser("alerts", help="show persisted alerts")
+    _add_state(p)
+    p.add_argument("--limit", type=int, default=50)
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_alerts)
+
+    p = sub.add_parser("halt", help="set the manual kill-switch halt flag")
+    _add_state(p)
+    p.add_argument("--reason", default="manual halt")
+    p.set_defaults(func=cmd_halt)
+
+    p = sub.add_parser("resume", help="clear manual and auto risk halts")
+    _add_state(p)
+    p.set_defaults(func=cmd_resume)
+
+    p = sub.add_parser("risk", help="evaluate and show risk limits / kill-switch status")
+    _add_state(p)
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_risk)
+
+    p = sub.add_parser("live", help="advance the live position state machine on closed bars")
+    _add_state(p)
+    p.add_argument("--bootstrap", choices=["latest", "all"], default="latest")
+    _add_data_options(p)
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_live)
+
+    p = sub.add_parser("position", help="show persisted live position/open orders/equity")
+    _add_state(p)
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_position)
 
     p = sub.add_parser("backtest", help="backtest current strategy params")
     _add_state(p)
@@ -322,6 +1203,31 @@ def build_parser() -> argparse.ArgumentParser:
     _add_state(p)
     p.add_argument("--window", default="test", choices=["all", "train", "validation", "test"])
     p.set_defaults(func=cmd_paper)
+
+    p = sub.add_parser("order", help="place a bracket order (entry + stop-loss + take-profit)")
+    _add_state(p)
+    p.add_argument("side", choices=["buy", "sell"])
+    p.add_argument("--symbol", help="instrument symbol (default: execution.symbol)")
+    p.add_argument("--qty", type=float, required=True)
+    p.add_argument("--type", dest="order_type", default="market", choices=["market", "limit"])
+    p.add_argument("--price", type=float, help="limit price (required for --type limit)")
+    p.add_argument("--stop-loss", type=float)
+    p.add_argument("--take-profit", type=float)
+    p.add_argument("--intent-key", help="idempotency key; reuse it to retry the same bracket")
+    p.add_argument("--mark-price", type=float, help="override paper broker mark price")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_order)
+
+    p = sub.add_parser("cancel", help="cancel an order by client order id")
+    _add_state(p)
+    p.add_argument("client_order_id")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_cancel)
+
+    p = sub.add_parser("reconcile", help="reconcile broker positions/balances/orders with local state")
+    _add_state(p)
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_reconcile)
 
     p = sub.add_parser("advance", help="append synthetic future bars (demo helper)")
     _add_state(p)
@@ -358,14 +1264,16 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--window", default="test", choices=["all", "train", "validation", "test"])
     p.add_argument("--llm", action="store_true")
     p.add_argument("--sleep-seconds", type=float, default=0.0)
+    _add_data_options(p)
     p.set_defaults(func=cmd_run)
 
-    p = sub.add_parser("serve", help="24/7 loop: paper + review, then sleep")
+    p = sub.add_parser("serve", help="24/7 loop: refresh data, paper + review, then sleep")
     _add_state(p)
     p.add_argument("--interval-hours", type=float, default=24.0)
     p.add_argument("--window", default="test", choices=["all", "train", "validation", "test"])
     p.add_argument("--llm", action="store_true")
     p.add_argument("--once", action="store_true", help="run one cycle then exit")
+    _add_data_options(p)
     p.set_defaults(func=cmd_serve)
 
     p = sub.add_parser("unlock", help="inspect/clear stale review lock")
@@ -387,7 +1295,23 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
     try:
         return int(args.func(args))
-    except (ConfigError, LockError, FileNotFoundError, ValueError) as exc:
+    except LockError as exc:
+        state_dir = getattr(args, "state", None)
+        if state_dir:
+            _alert_lock_if_stuck(state_dir)
+        print(f"error: {exc}")
+        return 1
+    except (
+        ConfigError,
+        FileNotFoundError,
+        ValueError,
+        BrokerError,
+        ExecutionError,
+        DataError,
+        LiveStateError,
+        AccountError,
+        RiskError,
+    ) as exc:
         print(f"error: {exc}")
         return 1
 

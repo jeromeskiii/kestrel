@@ -145,7 +145,7 @@ class BacktestTests(unittest.TestCase):
         for prices, gap in (([100, 101, 102, 103, 104], 50), ([104, 103, 102, 101, 100], 150)):
             bars = [Bar(datetime(2024, 1, 1) + timedelta(days=i), p, p, p, p, 1) for i, p in enumerate(prices)]
             bars.append(Bar(datetime(2024, 1, 6), gap, gap, gap, gap, 1))
-            params = {**DEFAULT_PARAMS, "fast_ma": 1, "slow_ma": 2, "stop_loss_pct": .05, "take_profit_pct": .9}
+            params = {**DEFAULT_PARAMS, "fast_ma": 1, "slow_ma": 2, "stop_loss_pct": .05, "take_profit_pct": .9, "allow_short": True}
             result = run_backtest(bars, params, {"fee_bps": 0, "slippage_bps": 0})
             self.assertEqual(result.trades[0].exit_reason, "stop_loss")
             self.assertEqual(result.trades[0].exit_price, gap)
@@ -212,7 +212,9 @@ class BacktestTests(unittest.TestCase):
         res = run_backtest(self.bars, scaled, COSTS, initial_capital=10000.0)
         self.assertEqual(res.trades[0].entry_idx, t)
         size = min(params["position_size_pct"], 0.10 / rv)
-        expected_units = 10000.0 * size / res.trades[0].entry_price
+        fee_rate = COSTS["fee_bps"] / 10000.0
+        notional = 10000.0 * size / (1.0 + fee_rate)
+        expected_units = notional / res.trades[0].entry_price
         self.assertAlmostEqual(res.trades[0].units, expected_units, places=2)
         self.assertLess(res.trades[0].units, fixed.trades[0].units)
 

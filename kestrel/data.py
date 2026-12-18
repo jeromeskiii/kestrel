@@ -10,6 +10,18 @@ from pathlib import Path
 from urllib.parse import urlencode
 
 
+class DataError(Exception):
+    """Base class for data freshness/integrity failures (fail closed)."""
+
+
+class StaleDataError(DataError):
+    """The latest closed bar is too old to trade on."""
+
+
+class DataIntegrityError(DataError):
+    """The bar series is malformed, gapped, or otherwise unusable."""
+
+
 @dataclass(frozen=True)
 class Bar:
     ts: datetime
@@ -18,6 +30,159 @@ class Bar:
     low: float
     close: float
     volume: float
+
+
+_INTERVAL_UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}
+
+
+def interval_seconds(interval: str) -> int:
+    """Convert an interval like 1m/5m/1h/6h/1d into seconds."""
+    text = str(interval).strip().lower()
+    if len(text) < 2:
+        raise ValueError(f"invalid interval: {interval!r}")
+    unit = text[-1]
+    if unit not in _INTERVAL_UNITS:
+        raise ValueError(f"invalid interval: {interval!r}")
+    try:
+        value = int(text[:-1])
+    except ValueError as exc:
+        raise ValueError(f"invalid interval: {interval!r}") from exc
+    if value <= 0:
+        raise ValueError(f"invalid interval: {interval!r}")
+    return value * _INTERVAL_UNITS[unit]
+
+
+def normalize_utc(dt: datetime) -> datetime:
+    """Normalize a datetime to naive UTC (the repo's internal convention)."""
+    if dt.tzinfo is not None:
+        return dt.astimezone(timezone.utc).replace(tzinfo=None)
+    return dt
+
+
+def utc_now_dt() -> datetime:
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def _with_ts(bar: Bar, ts: datetime) -> Bar:
+    if bar.ts == ts:
+        return bar
+    return Bar(ts, bar.open, bar.high, bar.low, bar.close, bar.volume)
+
+
+def normalize_bars(bars: list[Bar]) -> list[Bar]:
+    return [_with_ts(b, normalize_utc(b.ts)) for b in bars]
+
+
+def filter_closed_bars(bars: list[Bar], interval: str, now=None) -> list[Bar]:
+    """Keep only bars whose close time (open + interval) is at or before now."""
+    sec = interval_seconds(interval)
+    now_naive = normalize_utc(now) if now is not None else utc_now_dt()
+    out = []
+    for bar in bars:
+        ts = normalize_utc(bar.ts)
+        close_ts = ts + timedelta(seconds=sec)
+        if close_ts <= now_naive:
+            out.append(_with_ts(bar, ts))
+    out.sort(key=lambda b: b.ts)
+    return out
+
+
+def merge_bars(existing: list[Bar], incoming: list[Bar]) -> tuple[list[Bar], dict]:
+    """Merge and dedupe bars by UTC timestamp; incoming bars replace matches."""
+    merged: dict[datetime, Bar] = {}
+    for bar in existing:
+        ts = normalize_utc(bar.ts)
+        merged[ts] = _with_ts(bar, ts)
+    existing_count = len(merged)
+    added = duplicates = updated = 0
+    for bar in incoming:
+        ts = normalize_utc(bar.ts)
+        norm = _with_ts(bar, ts)
+        if ts in merged:
+            duplicates += 1
+            old = merged[ts]
+            if (old.open, old.high, old.low, old.close, old.volume) != (
+                norm.open,
+                norm.high,
+                norm.low,
+                norm.close,
+                norm.volume,
+            ):
+                updated += 1
+        else:
+            added += 1
+        merged[ts] = norm
+    ordered = [merged[ts] for ts in sorted(merged)]
+    return ordered, {
+        "existing": existing_count,
+        "incoming": len(incoming),
+        "added": added,
+        "duplicates": duplicates,
+        "updated": updated,
+        "total": len(ordered),
+    }
+
+
+def find_gaps(bars: list[Bar], interval: str, tolerance_bars: int = 0) -> list[dict]:
+    """Detect missing bars between consecutive timestamps."""
+    if len(bars) < 2:
+        return []
+    ordered = sorted(normalize_bars(bars), key=lambda b: b.ts)
+    sec = interval_seconds(interval)
+    gaps = []
+    for prev, nxt in zip(ordered, ordered[1:]):
+        delta = (nxt.ts - prev.ts).total_seconds()
+        if delta <= 0:
+            continue
+        steps = max(1, int(round(delta / sec)))
+        missing = steps - 1
+        if missing > int(tolerance_bars):
+            gaps.append(
+                {
+                    "from": prev.ts.strftime("%Y-%m-%d %H:%M:%S"),
+                    "to": nxt.ts.strftime("%Y-%m-%d %H:%M:%S"),
+                    "missing_bars": missing,
+                    "delta_seconds": delta,
+                }
+            )
+    return gaps
+
+
+def assess_freshness(
+    bars: list[Bar], interval: str, max_staleness_bars: float = 2.0, now=None
+) -> dict:
+    """Measure staleness from the latest closed bar's close time."""
+    sec = interval_seconds(interval)
+    now_naive = normalize_utc(now) if now is not None else utc_now_dt()
+    max_sec = max(0.0, float(max_staleness_bars)) * sec
+    result = {
+        "fresh": False,
+        "reason": None,
+        "last_bar_ts": None,
+        "last_bar_close": None,
+        "age_seconds": None,
+        "max_staleness_seconds": round(max_sec, 3),
+    }
+    if not bars:
+        result["reason"] = "no bars"
+        return result
+    ordered = sorted(normalize_bars(bars), key=lambda b: b.ts)
+    last_ts = ordered[-1].ts
+    last_close = last_ts + timedelta(seconds=sec)
+    age = (now_naive - last_close).total_seconds()
+    result["last_bar_ts"] = last_ts.strftime("%Y-%m-%d %H:%M:%S")
+    result["last_bar_close"] = last_close.strftime("%Y-%m-%d %H:%M:%S")
+    result["age_seconds"] = round(age, 3)
+    if age < -1.0:
+        result["reason"] = "latest bar is not closed yet (close time is in the future)"
+    elif age > max_sec + 1e-6:
+        result["reason"] = (
+            f"stale data: latest closed bar closed {age:.1f}s ago "
+            f"(max {max_sec:.1f}s)"
+        )
+    else:
+        result["fresh"] = True
+    return result
 
 
 def generate_synthetic(n_bars: int = 2600, seed: int = 42, start: datetime | None = None) -> list[Bar]:
@@ -64,13 +229,15 @@ def generate_synthetic(n_bars: int = 2600, seed: int = 42, start: datetime | Non
 def save_bars_csv(bars: list[Bar], path) -> None:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "w", newline="") as f:
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    with open(tmp, "w", newline="") as f:
         w = csv.writer(f)
         w.writerow(["timestamp", "open", "high", "low", "close", "volume"])
         for b in bars:
+            ts = normalize_utc(b.ts)
             w.writerow(
                 [
-                    b.ts.strftime("%Y-%m-%d %H:%M:%S"),
+                    ts.strftime("%Y-%m-%d %H:%M:%S"),
                     b.open,
                     b.high,
                     b.low,
@@ -78,13 +245,14 @@ def save_bars_csv(bars: list[Bar], path) -> None:
                     b.volume,
                 ]
             )
+    tmp.replace(path)
 
 
 def _parse_ts(raw: str) -> datetime:
     raw = raw.strip()
+    iso = raw[:-1] + "+00:00" if raw.endswith(("Z", "z")) else raw
     try:
-        dt = datetime.fromisoformat(raw)
-        return dt.replace(tzinfo=None)
+        return normalize_utc(datetime.fromisoformat(iso))
     except ValueError:
         pass
     for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d", "%d.%m.%Y %H:%M:%S"):
@@ -95,7 +263,7 @@ def _parse_ts(raw: str) -> datetime:
     raise ValueError(f"unrecognized timestamp format: {raw!r}")
 
 
-def load_csv(path) -> list[Bar]:
+def load_csv(path, min_bars: int = 3) -> list[Bar]:
     path = Path(path)
     if not path.exists():
         raise FileNotFoundError(f"data file not found: {path}")
@@ -121,23 +289,50 @@ def load_csv(path) -> list[Bar]:
                 continue
             bars.append(Bar(_parse_ts(ts_raw), o, h, low, c, vol))
     bars.sort(key=lambda b: b.ts)
-    if len(bars) < 3:
+    if len(bars) < min_bars:
         raise ValueError(f"{path} contains too few valid bars ({len(bars)})")
     return bars
 
 
-def fetch_binance(symbol: str = "BTCUSDT", interval: str = "1d", limit: int = 1000) -> list[Bar]:
-    url = (
-        "https://api.binance.com/api/v3/klines"
-        f"?symbol={symbol.upper()}&interval={interval}&limit={int(limit)}"
-    )
-    with urllib.request.urlopen(url, timeout=20) as resp:
-        raw = json.loads(resp.read().decode())
-    bars = []
-    for k in raw:
-        ts = datetime.fromtimestamp(k[0] / 1000, tz=timezone.utc).replace(tzinfo=None)
-        bars.append(
-            Bar(
+def fetch_binance(
+    symbol: str = "BTCUSDT",
+    interval: str = "1d",
+    limit: int = 1000,
+    *,
+    closed_only: bool = True,
+    now=None,
+) -> list[Bar]:
+    """Fetch Binance klines, paginating past the 1000-per-request cap."""
+    limit = int(limit)
+    if limit <= 0:
+        return []
+    sec = interval_seconds(interval)
+    now_naive = normalize_utc(now) if now is not None else utc_now_dt()
+    now_ms = int(now_naive.replace(tzinfo=timezone.utc).timestamp() * 1000)
+    bars_by_ts: dict[datetime, Bar] = {}
+    fetched_rows = 0
+    start_ms = None
+    while fetched_rows < limit:
+        want = min(1000, limit - fetched_rows)
+        url = (
+            "https://api.binance.com/api/v3/klines"
+            f"?symbol={symbol.upper()}&interval={interval}&limit={want}"
+        )
+        if start_ms is not None:
+            url += f"&startTime={int(start_ms)}"
+        with urllib.request.urlopen(url, timeout=20) as resp:
+            raw = json.loads(resp.read().decode())
+        if not raw:
+            break
+        for k in raw:
+            if closed_only:
+                close_ms = (
+                    int(k[6]) if len(k) > 6 else int(k[0]) + sec * 1000 - 1
+                )
+                if close_ms >= now_ms:
+                    continue
+            ts = datetime.fromtimestamp(k[0] / 1000, tz=timezone.utc).replace(tzinfo=None)
+            bars_by_ts[ts] = Bar(
                 ts=ts,
                 open=float(k[1]),
                 high=float(k[2]),
@@ -145,11 +340,22 @@ def fetch_binance(symbol: str = "BTCUSDT", interval: str = "1d", limit: int = 10
                 close=float(k[4]),
                 volume=float(k[5]),
             )
-        )
-    return bars
+        fetched_rows += len(raw)
+        if len(raw) < want:
+            break
+        last_open_ms = int(raw[-1][0])
+        start_ms = last_open_ms + sec * 1000
+    return [bars_by_ts[ts] for ts in sorted(bars_by_ts)]
 
 
-def fetch_coinbase(product: str, granularity: int, limit: int) -> list[Bar]:
+def fetch_coinbase(
+    product: str,
+    granularity: int,
+    limit: int,
+    *,
+    closed_only: bool = True,
+    now=None,
+) -> list[Bar]:
     """Public Coinbase Exchange candles (single page, ~350 bars max)."""
     url = (
         f"https://api.exchange.coinbase.com/products/{product}/candles?"
@@ -158,7 +364,12 @@ def fetch_coinbase(product: str, granularity: int, limit: int) -> list[Bar]:
     req = urllib.request.Request(url, headers={"User-Agent": "kestrel/0.1"})
     with urllib.request.urlopen(req, timeout=20) as resp:
         raw = json.loads(resp.read().decode())
-    rows = sorted(raw, key=lambda r: int(r[0]))[-int(limit):]
+    rows = sorted(raw, key=lambda r: int(r[0]))
+    if closed_only:
+        now_naive = normalize_utc(now) if now is not None else utc_now_dt()
+        now_ts = int(now_naive.replace(tzinfo=timezone.utc).timestamp())
+        rows = [r for r in rows if int(r[0]) + int(granularity) <= now_ts]
+    rows = rows[-int(limit):]
     bars = []
     for row in rows:
         ts = datetime.fromtimestamp(row[0], tz=timezone.utc).replace(tzinfo=None)
@@ -185,22 +396,46 @@ _COINBASE_GRANULARITY = {
 }
 
 
-def fetch_ohlcv(symbol: str = "BTCUSDT", interval: str = "1d", limit: int = 1000) -> list[Bar]:
-    """Fetch public OHLCV data: Binance first, Coinbase Exchange fallback."""
-    errors = []
-    try:
-        return fetch_binance(symbol, interval, min(int(limit), 1000))
-    except Exception as exc:  # noqa: BLE001
-        errors.append(f"binance: {exc}")
+def fetch_ohlcv(
+    symbol: str = "BTCUSDT",
+    interval: str = "1d",
+    limit: int = 1000,
+    *,
+    closed_only: bool = True,
+    now=None,
+    source: str = "auto",
+) -> list[Bar]:
+    """Fetch public OHLCV data: Binance (paginated) with Coinbase fallback."""
+    limit = int(limit)
+    source = str(source or "auto").lower()
+    if source not in ("auto", "binance", "coinbase"):
+        raise ValueError(f"unknown data source: {source!r}")
+    errors: list[str] = []
+    if source in ("auto", "binance"):
+        try:
+            bars = fetch_binance(
+                symbol, interval, limit, closed_only=closed_only, now=now
+            )
+            return sorted(bars, key=lambda b: b.ts)
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"binance: {exc}")
+            if source == "binance":
+                raise RuntimeError("; ".join(errors)) from exc
     if interval not in _COINBASE_GRANULARITY:
         errors.append(f"coinbase: unsupported interval {interval!r}")
         raise RuntimeError("; ".join(errors))
     base = symbol.upper()
     product = base[:-4] + "-USD" if base.endswith("USDT") else base
     try:
-        bars = fetch_coinbase(product, _COINBASE_GRANULARITY[interval], int(limit))
+        bars = fetch_coinbase(
+            product,
+            _COINBASE_GRANULARITY[interval],
+            limit,
+            closed_only=closed_only,
+            now=now,
+        )
         if bars:
-            return bars
+            return sorted(bars, key=lambda b: b.ts)
         errors.append("coinbase: empty response")
     except Exception as exc:  # noqa: BLE001
         errors.append(f"coinbase: {exc}")

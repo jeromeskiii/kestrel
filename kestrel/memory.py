@@ -6,6 +6,7 @@ from pathlib import Path
 from . import llm
 from .backtest import run_backtest
 from .config import state_paths, utc_now
+from .venue import funding_bps_per_day, validate_market_config
 
 RECALL_SAME = 5
 RECALL_OTHER = 3
@@ -26,6 +27,11 @@ def _append(state_dir, entry: dict) -> None:
     p.parent.mkdir(parents=True, exist_ok=True)
     with open(p, "a") as f:
         f.write(json.dumps(entry) + "\n")
+
+
+def append_entry(state_dir, entry: dict) -> None:
+    """Append one raw memory entry (used by idempotent promotion recovery)."""
+    _append(state_dir, entry)
 
 
 def load_entries(state_dir) -> list[dict]:
@@ -57,7 +63,7 @@ def _fold(entries: list[dict]) -> tuple[list[dict], dict, dict]:
     return decisions, outcomes, lessons
 
 
-def record_decision(
+def build_decision_entry(
     state_dir,
     cfg: dict,
     candidate: dict,
@@ -67,7 +73,7 @@ def record_decision(
     falsifier: str,
     observation_bars: int | None = None,
 ) -> dict:
-    """Write a decision entry BEFORE the outcome is known (append-only)."""
+    """Build a decision entry (not yet appended) for durable promotion intent."""
     entries = load_entries(state_dir)
     count = sum(1 for e in entries if e.get("kind") == "decision")
     obs = int(
@@ -79,7 +85,7 @@ def record_decision(
     old_params = dict(new_params)
     old_params[candidate["variable"]] = candidate["old"]
     last_bar = bars[-1]
-    entry = {
+    return {
         "kind": "decision",
         "id": f"d{count + 1:03d}",
         "recorded": utc_now(),
@@ -97,6 +103,29 @@ def record_decision(
         "applied_at_date": last_bar.ts.strftime("%Y-%m-%d"),
         "strategy_version": cfg.get("version", 1),
     }
+
+
+def record_decision(
+    state_dir,
+    cfg: dict,
+    candidate: dict,
+    review_no: int,
+    bars,
+    thesis: str,
+    falsifier: str,
+    observation_bars: int | None = None,
+) -> dict:
+    """Write a decision entry BEFORE the outcome is known (append-only)."""
+    entry = build_decision_entry(
+        state_dir,
+        cfg,
+        candidate,
+        review_no,
+        bars,
+        thesis,
+        falsifier,
+        observation_bars=observation_bars,
+    )
     _append(state_dir, entry)
     return entry
 
@@ -115,12 +144,14 @@ def _deterministic_lesson(decision: dict, outcome: dict) -> str:
 
 def settle_due(state_dir, bars, cfg: dict, use_llm: bool = False) -> list[dict]:
     """Settle decisions whose fixed observation window has elapsed. Caller holds the lock."""
+    validate_market_config(cfg)
     entries = load_entries(state_dir)
     decisions, outcomes, lessons = _fold(entries)
     settled: list[dict] = []
     n_bars = len(bars)
     costs = cfg["costs"]
     capital = float(cfg["initial_capital"])
+    funding = funding_bps_per_day(cfg)
 
     for d in decisions:
         if d["id"] in outcomes and d["id"] in lessons:
@@ -142,10 +173,22 @@ def settle_due(state_dir, bars, cfg: dict, use_llm: bool = False) -> list[dict]:
         if end > n_bars:
             continue
         new_res = run_backtest(
-            bars, d["new_params"], costs, start_idx=start, end_idx=end, initial_capital=capital
+            bars,
+            d["new_params"],
+            costs,
+            start_idx=start,
+            end_idx=end,
+            initial_capital=capital,
+            funding_bps_per_day=funding,
         )
         old_res = run_backtest(
-            bars, d["old_params"], costs, start_idx=start, end_idx=end, initial_capital=capital
+            bars,
+            d["old_params"],
+            costs,
+            start_idx=start,
+            end_idx=end,
+            initial_capital=capital,
+            funding_bps_per_day=funding,
         )
         new_ret = float(new_res.metrics["total_return_pct"])
         old_ret = float(old_res.metrics["total_return_pct"])

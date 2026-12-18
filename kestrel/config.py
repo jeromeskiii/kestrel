@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import json
 import os
 import time
@@ -28,7 +29,7 @@ DEFAULT_PARAMS = {
     "take_profit_pct": 0.12,
     "position_size_pct": 0.5,
     "vol_target_pct": 0.0,
-    "allow_short": True,
+    "allow_short": False,
 }
 
 # Discrete grid explored one variable at a time.
@@ -43,7 +44,65 @@ PARAM_GRID = {
     "allow_short": [True, False],
 }
 
-DEFAULT_COSTS = {"fee_bps": 10.0, "slippage_bps": 5.0}
+# Retail-conservative taker fee + slippage (per side). Binance VIP0 spot is
+# ~10 bps, but retail venues/tiers commonly run 25-60 bps; configure or use
+# --venue to match the actual account tier.
+DEFAULT_COSTS = {"fee_bps": 25.0, "slippage_bps": 10.0}
+DEFAULT_RISK = {
+    "max_position_notional": 10000.0,
+    "max_daily_loss_pct": 5.0,
+    "max_orders_per_day": 10,
+    "max_drawdown_pct": 20.0,
+    "failure_floor_pct": -15.0,
+}
+DEFAULT_SECURITY = {
+    "api_key_source": "env",  # env | keychain; never inline in config
+    "api_key_env": "KESTREL_API_KEY",
+    "api_secret_env": "KESTREL_API_SECRET",
+    "keychain_service": "kestrel",
+    "trade_only": True,
+    "withdrawal_enabled": False,
+    "ip_allowlist": [],
+    "require_ip_allowlist": True,
+}
+DEFAULT_OPS = {
+    "alert_webhook_url": None,
+    "alert_webhook_timeout_seconds": 3.0,
+    "lock_stuck_seconds": 600.0,
+    "require_launch_limits": True,
+    "max_launch_capital": 250.0,
+    "max_launch_position_notional": 50.0,
+    "max_launch_orders_per_day": 5,
+}
+DEFAULT_DATA = {
+    "source": "synthetic",
+    "symbol": "BTCUSDT",
+    "interval": "1d",
+    "refresh_enabled": False,
+    "max_staleness_bars": 2,
+    "gap_tolerance_bars": 0,
+    "fetch_limit": 1000,
+    "max_fetch_bars": 5000,
+}
+DEFAULT_EXECUTION = {
+    "broker": "paper",
+    "venue": "retail_conservative",
+    "market_type": "spot",
+    "funding_bps_per_day": 3.0,
+    "symbol": "BTCUSDT",
+    "quote_currency": "USDT",
+    "tick_size": 0.01,
+    "lot_size": 0.0001,
+    "min_notional": 10.0,
+    "instruments": {
+        "BTCUSDT": {"tick_size": 0.01, "lot_size": 0.0001, "min_notional": 10.0}
+    },
+    "max_retries": 3,
+    "retry_backoff_seconds": 0.1,
+    "order_timeout_seconds": 1.0,
+    "poll_interval_seconds": 0.05,
+    "paper_partial_fill_ratio": 1.0,
+}
 MODES = ("read_only", "write")
 LOCK_TTL_SECONDS = 2 * 60 * 60
 
@@ -67,9 +126,20 @@ def state_paths(state_dir) -> dict[str, Path]:
         "config": s / "config.json",
         "baseline": s / "baseline.json",
         "ledger": s / "ledger.csv",
+        "fills": s / "fills.csv",
+        "account": s / "account.json",
         "memory": s / "memory.jsonl",
         "history": s / "history.jsonl",
         "reviews": s / "reviews",
+        "execution": s / "execution.json",
+        "broker": s / "broker.json",
+        "live_state": s / "live_state.json",
+        "risk": s / "risk.json",
+        "halt": s / "HALT",
+        "promotion_intent": s / "promotion_intent.json",
+        "alerts": s / "alerts.jsonl",
+        "monitor": s / "monitor.json",
+        "data_status": s / "data_status.json",
         "lock": s / ".lock",
     }
 
@@ -87,12 +157,24 @@ def _portable_data_path(data_path) -> str:
         return str(resolved)
 
 
-def init_state(state_dir, data_path, initial_capital: float = 10000.0, force: bool = False) -> dict:
+def init_state(
+    state_dir,
+    data_path,
+    initial_capital: float = 10000.0,
+    force: bool = False,
+    data_source: str | None = None,
+    data_overrides: dict | None = None,
+) -> dict:
     p = state_paths(state_dir)
     p["state"].mkdir(parents=True, exist_ok=True)
     p["reviews"].mkdir(parents=True, exist_ok=True)
     if p["config"].exists() and not force:
         raise ConfigError(f"{p['config']} already exists (use --force to reset)")
+    data_cfg = copy.deepcopy(DEFAULT_DATA)
+    if data_source:
+        data_cfg["source"] = str(data_source)
+    if data_overrides:
+        data_cfg.update(data_overrides)
     cfg = {
         "created_at": utc_now(),
         "mode": "read_only",
@@ -102,10 +184,31 @@ def init_state(state_dir, data_path, initial_capital: float = 10000.0, force: bo
         "params": dict(DEFAULT_PARAMS),
         "costs": dict(DEFAULT_COSTS),
         "goals": dict(DEFAULT_GOALS),
+        "execution": copy.deepcopy(DEFAULT_EXECUTION),
+        "data": data_cfg,
+        "risk": copy.deepcopy(DEFAULT_RISK),
+        "security": copy.deepcopy(DEFAULT_SECURITY),
+        "ops": copy.deepcopy(DEFAULT_OPS),
     }
     save_config(state_dir, cfg)
     if force:
-        for key in ("baseline", "ledger", "history", "memory"):
+        for key in (
+            "baseline",
+            "ledger",
+            "fills",
+            "account",
+            "history",
+            "memory",
+            "execution",
+            "broker",
+            "live_state",
+            "risk",
+            "halt",
+            "promotion_intent",
+            "alerts",
+            "monitor",
+            "data_status",
+        ):
             p[key].unlink(missing_ok=True)
         for report in p["reviews"].glob("*-review-*.md"):
             report.unlink()
@@ -128,6 +231,36 @@ def load_config(state_dir) -> dict:
     # Forward-compatible defaults for configs written by older versions.
     for key, value in DEFAULT_PARAMS.items():
         cfg.setdefault("params", {}).setdefault(key, value)
+    exec_cfg = cfg.setdefault("execution", {})
+    if isinstance(exec_cfg, dict):
+        for key, value in DEFAULT_EXECUTION.items():
+            if key == "instruments":
+                if not exec_cfg.get("instruments"):
+                    exec_cfg["instruments"] = copy.deepcopy(value)
+            else:
+                exec_cfg.setdefault(key, copy.deepcopy(value))
+    data_cfg = cfg.setdefault("data", {})
+    if isinstance(data_cfg, dict):
+        for key, value in DEFAULT_DATA.items():
+            data_cfg.setdefault(key, copy.deepcopy(value))
+    goals = cfg.get("goals", {}) if isinstance(cfg.get("goals"), dict) else {}
+    risk_defaults = copy.deepcopy(DEFAULT_RISK)
+    if goals.get("failure_floor_pct") is not None:
+        risk_defaults["failure_floor_pct"] = float(goals["failure_floor_pct"])
+    if goals.get("max_drawdown_pct") is not None:
+        risk_defaults["max_drawdown_pct"] = float(goals["max_drawdown_pct"])
+    risk_cfg = cfg.setdefault("risk", {})
+    if isinstance(risk_cfg, dict):
+        for key, value in risk_defaults.items():
+            risk_cfg.setdefault(key, copy.deepcopy(value))
+    sec_cfg = cfg.setdefault("security", {})
+    if isinstance(sec_cfg, dict):
+        for key, value in DEFAULT_SECURITY.items():
+            sec_cfg.setdefault(key, copy.deepcopy(value))
+    ops_cfg = cfg.setdefault("ops", {})
+    if isinstance(ops_cfg, dict):
+        for key, value in DEFAULT_OPS.items():
+            ops_cfg.setdefault(key, copy.deepcopy(value))
     return cfg
 
 
