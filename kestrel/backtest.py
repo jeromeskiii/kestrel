@@ -71,6 +71,7 @@ class Trade:
     fees: float
     pnl: float
     exit_reason: str
+    funding: float = 0.0
 
 
 @dataclass
@@ -106,6 +107,7 @@ def _compute_metrics(equity_curve, trades, initial_capital, ppy) -> dict:
         "profit_factor": None,
         "avg_trade_pnl": 0.0,
         "total_fees": round(sum(t.fees for t in trades), 2),
+        "total_funding": round(sum(getattr(t, "funding", 0.0) for t in trades), 2),
         "final_equity": round(eq[-1] if eq else float(initial_capital), 2),
     }
     if not eq:
@@ -213,6 +215,7 @@ def run_backtest(
     start_idx: int = 0,
     end_idx: int | None = None,
     initial_capital: float = 10000.0,
+    funding_bps_per_day: float = 0.0,
 ) -> BacktestResult:
     """Event-driven backtest. Signals use close[t]; execution happens at open[t+1].
 
@@ -234,10 +237,11 @@ def run_backtest(
     stop_loss = float(params["stop_loss_pct"])
     take_profit = float(params["take_profit_pct"])
     size_pct = float(params["position_size_pct"])
-    allow_short = bool(params.get("allow_short", True))
+    allow_short = bool(params.get("allow_short", False))
     vol_target = float(params.get("vol_target_pct", 0.0))
     fee_rate = float(costs["fee_bps"]) / 10000.0
     slip_rate = float(costs["slippage_bps"]) / 10000.0
+    funding_rate = float(funding_bps_per_day) / 10000.0
 
     closes = [b.close for b in bars]
     fast = sma(closes, fast_ma)
@@ -254,6 +258,7 @@ def run_backtest(
     entry_idx = 0
     entry_time = ""
     entry_fee = 0.0
+    position_funding = 0.0
     pending = None
     trades: list[Trade] = []
     equity_curve: list[tuple] = []
@@ -266,13 +271,15 @@ def run_backtest(
 
     def open_position(new_side: int, open_px: float, idx: int, ts) -> None:
         nonlocal cash, side, units, entry_price, entry_idx, entry_time, entry_fee
+        nonlocal position_funding
         px = buy_price(open_px) if new_side == 1 else sell_price(open_px)
         size = size_pct
         if vol_target > 0.0 and vols is not None and idx > 0:
             rv = vols[idx - 1]  # trailing vol known at the signal bar (no lookahead)
             if rv is not None and rv > 0:
                 size = min(size_pct, vol_target / rv)
-        notional = cash * size
+        # Reserve the entry fee so full-size sizing cannot spend more than cash.
+        notional = (cash * size) / (1.0 + fee_rate)
         units = notional / px
         entry_fee = notional * fee_rate
         cash -= entry_fee
@@ -280,9 +287,10 @@ def run_backtest(
         entry_price = px
         entry_idx = idx
         entry_time = ts.strftime("%Y-%m-%d %H:%M:%S")
+        position_funding = 0.0
 
     def close_position(raw_px: float, idx: int, ts, reason: str) -> None:
-        nonlocal cash, side, units, entry_price, entry_fee
+        nonlocal cash, side, units, entry_price, entry_fee, position_funding
         px = sell_price(raw_px) if side == 1 else buy_price(raw_px)
         gross = (px - entry_price) * units * side
         exit_fee = units * px * fee_rate
@@ -300,14 +308,16 @@ def run_backtest(
                 units=round(units, 6),
                 gross_pnl=round(gross, 4),
                 fees=round(total_fees, 4),
-                pnl=round(gross - total_fees, 4),
+                pnl=round(gross - total_fees - position_funding, 4),
                 exit_reason=reason,
+                funding=round(position_funding, 4),
             )
         )
         side = 0
         units = 0.0
         entry_price = 0.0
         entry_fee = 0.0
+        position_funding = 0.0
 
     for t in range(start_idx, end_idx):
         bar = bars[t]
@@ -328,7 +338,7 @@ def run_backtest(
                 hit_sl = sl is not None and bar.low <= sl
                 hit_tp = tp is not None and bar.high >= tp
                 if hit_sl:
-                    close_position(sl, t, bar.ts, "stop_loss")
+                    close_position(min(sl, bar.open), t, bar.ts, "stop_loss")
                 elif hit_tp:
                     close_position(tp, t, bar.ts, "take_profit")
             else:
@@ -337,9 +347,19 @@ def run_backtest(
                 hit_sl = sl is not None and bar.high >= sl
                 hit_tp = tp is not None and bar.low <= tp
                 if hit_sl:
-                    close_position(sl, t, bar.ts, "stop_loss")
+                    close_position(max(sl, bar.open), t, bar.ts, "stop_loss")
                 elif hit_tp:
                     close_position(tp, t, bar.ts, "take_profit")
+
+        # 2b) Funding accrual on an open futures/margin position (per day).
+        if side != 0 and funding_rate != 0.0 and t > start_idx:
+            elapsed_days = (bar.ts - bars[t - 1].ts).total_seconds() / 86400.0
+            if elapsed_days > 0:
+                funding_cost = (
+                    side * units * bar.close * funding_rate * elapsed_days
+                )
+                cash -= funding_cost
+                position_funding += funding_cost
 
         # 3) Mark-to-market equity at the close.
         if side == 0:

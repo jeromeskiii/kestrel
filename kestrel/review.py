@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from . import llm, memory
+from .account import account_summary
 from .backtest import VOL_LOOKBACK_BARS, run_backtest
 from .config import (
     PARAM_GRID,
@@ -18,7 +19,15 @@ from .config import (
     utc_now,
 )
 from .data import load_csv, split_indices
-from .ledger import ledger_summary, load_ledger
+from .promotion import reconcile_promotions, start_promotion
+from .risk import evaluate_risk
+from .security import validate_key_safety
+from .venue import (
+    funding_bps_per_day,
+    market_type,
+    short_allowed,
+    validate_market_config,
+)
 
 
 def window_indices(n: int, window: str) -> tuple[int, int]:
@@ -29,6 +38,7 @@ def window_indices(n: int, window: str) -> tuple[int, int]:
 
 
 def backtest_window(cfg: dict, bars, window: str = "all"):
+    validate_market_config(cfg)
     start, end = window_indices(len(bars), window)
     return run_backtest(
         bars,
@@ -37,6 +47,7 @@ def backtest_window(cfg: dict, bars, window: str = "all"):
         start_idx=start,
         end_idx=end,
         initial_capital=cfg["initial_capital"],
+        funding_bps_per_day=funding_bps_per_day(cfg),
     )
 
 
@@ -59,9 +70,10 @@ def ensure_baseline(state_dir, cfg: dict, bars) -> dict:
         and baseline.get("version") == cfg["version"]
         and baseline.get("params") == cfg["params"]
     )
-    if fresh:
-        return baseline
-    baseline = compute_baseline(cfg, bars)
+    current = compute_baseline(cfg, bars)
+    if fresh and baseline.get("created_at"):
+        current["created_at"] = baseline["created_at"]
+    baseline = current
     save_baseline(state_dir, baseline)
     return baseline
 
@@ -120,12 +132,14 @@ def valid_params(params: dict) -> bool:
     return True
 
 
-def build_candidates(params: dict) -> list[dict]:
+def build_candidates(params: dict, *, allow_short_allowed: bool = True) -> list[dict]:
     """Every candidate changes exactly ONE variable from the current params."""
     out = []
     for name, options in PARAM_GRID.items():
         for opt in options:
             if opt == params.get(name):
+                continue
+            if name == "allow_short" and opt is True and not allow_short_allowed:
                 continue
             cand = dict(params)
             cand[name] = opt
@@ -149,7 +163,10 @@ def select_candidate(cfg: dict, bars, base_val: dict, base_test: dict) -> dict:
 
     val_start, val_end = window_indices(len(bars), "validation")
     scored = []
-    for cand in build_candidates(cfg["params"]):
+    funding = funding_bps_per_day(cfg)
+    for cand in build_candidates(
+        cfg["params"], allow_short_allowed=short_allowed(cfg)
+    ):
         res = run_backtest(
             bars,
             cand["params"],
@@ -157,6 +174,7 @@ def select_candidate(cfg: dict, bars, base_val: dict, base_test: dict) -> dict:
             start_idx=val_start,
             end_idx=val_end,
             initial_capital=cfg["initial_capital"],
+            funding_bps_per_day=funding,
         )
         cand = dict(cand)
         cand["validation"] = res.metrics
@@ -221,6 +239,7 @@ def select_candidate(cfg: dict, bars, base_val: dict, base_test: dict) -> dict:
         start_idx=test_start,
         end_idx=test_end,
         initial_capital=cfg["initial_capital"],
+        funding_bps_per_day=funding,
     )
     chosen["test"] = test_res.metrics
 
@@ -336,7 +355,8 @@ def _fmt_metrics(m: dict) -> str:
         f"| Max DD: {m.get('max_drawdown_pct', 0.0)}%{dd_dates} "
         f"| VaR95: {m.get('var_95_pct', 0.0)}% | ES95: {m.get('expected_shortfall_pct', 0.0)}% "
         f"| Trades: {m.get('trades', 0)} | Win rate: {m.get('win_rate_pct', 0.0)}% "
-        f"| Profit factor: {pf if pf is not None else 'n/a'} | Fees: ${m.get('total_fees', 0.0)}"
+        f"| Profit factor: {pf if pf is not None else 'n/a'} | Fees: ${m.get('total_fees', 0.0)} "
+        f"| Funding: ${m.get('total_funding', 0.0)}"
     )
 
 
@@ -346,7 +366,7 @@ def _deterministic_reflection(checks, selection, decision_entry=None) -> str:
     cand = selection.get("candidate")
     if status == "no_candidate":
         head = "No single-variable change beat the required validation Sharpe improvement."
-        tail = "Keep collecting paper trades and revisit next cycle rather than forcing a change."
+        tail = "Keep collecting live account results and revisit next cycle rather than forcing a change."
     elif status == "gate_failed":
         head = (
             f"Candidate `{cand['variable']}` {cand['old']} -> {cand['new']} improved validation "
@@ -369,9 +389,9 @@ def _deterministic_reflection(checks, selection, decision_entry=None) -> str:
                 f"{decision_entry['observation_bars']} bars."
             )
     goals_line = (
-        "All numeric goals passed on validation."
+        "All numeric goals passed on the live account."
         if not failed
-        else "Goals missed on validation: " + ", ".join(failed) + "."
+        else "Goals missed on the live account: " + ", ".join(failed) + "."
     )
     return f"- {head}\n- {goals_line}\n- {tail}"
 
@@ -380,7 +400,8 @@ def _build_report(
     review_no: int,
     cfg: dict,
     baseline: dict,
-    ledger: dict,
+    account: dict,
+    risk: dict | None,
     checks: list[dict],
     selection: dict,
     bear: list[str],
@@ -398,10 +419,14 @@ def _build_report(
         f"- Generated: {now.strftime('%Y-%m-%d %H:%M UTC')}",
         f"- Mode: `{cfg['mode']}` | Strategy version: {cfg['version']}",
         f"- Decision: **{decision}**",
-        f"- Conditioning: data=`{cfg['data_path']}` | costs: fee {cfg['costs']['fee_bps']} bps/side, "
-        f"slippage {cfg['costs']['slippage_bps']} bps/side",
+        f"- Conditioning: data=`{cfg['data_path']}` | venue="
+        f"{cfg.get('execution', {}).get('venue', 'n/a')} market="
+        f"{market_type(cfg)} allow_short={bool(cfg['params'].get('allow_short', False))} "
+        f"funding={funding_bps_per_day(cfg)} bps/day | costs: fee "
+        f"{cfg['costs']['fee_bps']} bps/side, slippage "
+        f"{cfg['costs']['slippage_bps']} bps/side",
         "",
-        "## 1. Numeric goals vs validation baseline",
+        "## 1. Numeric goals vs live account",
         "",
     ]
     for c in checks:
@@ -409,14 +434,33 @@ def _build_report(
         lines.append(f"- [{mark}] {c['name']}: target {c['target']}, actual {c['actual']}")
     lines += [
         "",
-        "## 2. Paper / live trade ledger (window-to-date)",
+        "## 2. Live account ledger (fill-based, continuous)",
         "",
-        f"- Trades: {ledger['trades']} | Net P&L: ${ledger['net_pnl']} "
-        f"| Total return: {ledger['total_return_pct']}% | Last 30d: {ledger['return_30d_pct']}% "
-        f"| Win rate: {ledger['win_rate_pct']}% | Profit factor: {ledger['profit_factor']} "
-        f"| Max DD: {ledger['max_drawdown_pct']}% | Fees: ${ledger['total_fees']}",
+        f"- Fills: {account.get('fills', 0)} | Trades: {account.get('trades', 0)} "
+        f"| Equity: ${account.get('equity', 0)} | Net P&L: ${account.get('net_pnl', 0)} "
+        f"| Total return: {account.get('total_return_pct', 0)}% "
+        f"| Last 30d: {account.get('return_last_30d_pct', 0)}% "
+        f"| Sharpe: {account.get('sharpe', 0)} "
+        f"| Max DD: {account.get('max_drawdown_pct', 0)}% "
+        f"| Win rate: {account.get('win_rate_pct', 0)}% "
+        f"| Profit factor: {account.get('profit_factor')} "
+        f"| Fees: ${account.get('total_fees', 0)} "
+        f"| Funding: ${account.get('total_funding', 0)}",
+        f"- Cash: ${account.get('cash', 0)} | Realized: ${account.get('realized_pnl', 0)} "
+        f"| Unrealized: ${account.get('unrealized_pnl', 0)} "
+        f"| Positions: {len(account.get('positions') or {})}",
+        (
+            "- Risk kill switch: HALTED — "
+            + ("; ".join(
+                f"{r.get('type')}: {r.get('detail', '')}"
+                for r in (risk.get("reasons") or [])
+                if isinstance(r, dict)
+            ) or "engaged")
+            if risk and risk.get("halted")
+            else "- Risk kill switch: clear"
+        ),
         "",
-        "## 3. Frozen baseline metrics",
+        "## 3. Frozen baseline metrics (backtest reference for candidate selection)",
         "",
         "Validation (in-sample for candidate selection):",
         _fmt_metrics(baseline["validation"]["metrics"]),
@@ -513,142 +557,208 @@ def _build_report(
     return "\n".join(lines)
 
 
-def run_review(state_dir, use_llm: bool = False, force_unlock: bool = False) -> dict:
+def run_review(
+    state_dir,
+    use_llm: bool = False,
+    force_unlock: bool = False,
+    *,
+    under_lock: bool = False,
+) -> dict:
+    if under_lock:
+        return _run_review_locked(state_dir, use_llm=use_llm)
     with state_lock(state_dir, force=force_unlock):
-        cfg = load_config(state_dir)
-        bars = load_csv(cfg["data_path"])
-        if len(bars) < 30:
-            raise ConfigError("need at least 30 bars of data")
+        return _run_review_locked(state_dir, use_llm=use_llm)
 
-        baseline = ensure_baseline(state_dir, cfg, bars)
-        baseline_before = baseline
-        base_val = baseline["validation"]["metrics"]
-        base_test = baseline["test"]["metrics"]
 
-        # Settle prior decisions whose observation window has elapsed, then recall memory.
-        settled = memory.settle_due(state_dir, bars, cfg, use_llm=use_llm)
-        dataset = Path(cfg["data_path"]).name
-        recall = memory.recall_text(state_dir, dataset, latest_idx=len(bars) - 1)
+def _run_review_locked(state_dir, use_llm: bool = False) -> dict:
+    reconcile_promotions(state_dir)
+    cfg = load_config(state_dir)
+    validate_market_config(cfg)
+    validate_key_safety(cfg)
+    bars = load_csv(cfg["data_path"])
+    if len(bars) < 30:
+        raise ConfigError("need at least 30 bars of data")
 
-        rows = load_ledger(state_dir)
-        lsummary = ledger_summary(rows, float(cfg["initial_capital"]))
-        checks = goal_checks(base_val, cfg["goals"])
+    baseline = ensure_baseline(state_dir, cfg, bars)
+    baseline_before = baseline
+    base_val = baseline["validation"]["metrics"]
+    base_test = baseline["test"]["metrics"]
 
-        selection = select_candidate(cfg, bars, base_val, base_test)
-        status = selection["status"]
-        cand = selection.get("candidate")
-        bear: list[str] = []
-        if cand:
-            cand["thesis"] = make_thesis(cand, base_val, cfg["goals"])
-            cand["falsifier"] = make_falsifier(cand, base_test, cfg["goals"])
-            bear = bear_case(selection, base_val, base_test, cfg["goals"])
+    # Settle prior decisions whose observation window has elapsed, then recall memory.
+    settled = memory.settle_due(state_dir, bars, cfg, use_llm=use_llm)
+    dataset = Path(cfg["data_path"]).name
+    recall = memory.recall_text(state_dir, dataset, latest_idx=len(bars) - 1)
 
-        reviews_dir = state_paths(state_dir)["reviews"]
-        reviews_dir.mkdir(parents=True, exist_ok=True)
-        review_no = len(list(reviews_dir.glob("*-review-*.md"))) + 1
+    live_account = account_summary(
+        state_dir, initial_capital=float(cfg["initial_capital"])
+    )
+    risk_report = evaluate_risk(state_dir, cfg, account=live_account)
+    checks = goal_checks(live_account, cfg["goals"])
 
-        mode_used = cfg["mode"]
-        applied = False
-        decision_entry = None
-        if status == "candidate" and mode_used == "write":
-            applied = True
-            decision = "APPLIED"
-            cfg["params"] = dict(cand["params"])
-            cfg["version"] = int(cfg.get("version", 1)) + 1
-            # Single-shot manual gate: one approval applies at most one change.
-            cfg["mode"] = "read_only"
-            save_config(state_dir, cfg)
-            baseline = compute_baseline(cfg, bars)
-            save_baseline(state_dir, baseline)
-            decision_entry = memory.record_decision(
-                state_dir, cfg, cand, review_no, bars, cand["thesis"], cand["falsifier"]
-            )
-        elif status == "candidate":
-            decision = (
-                "PROPOSED (read-only; flip `mode` to write and re-run review to apply)"
-            )
-        elif status == "gate_failed":
-            decision = "REJECTED BY OOS GATE"
-        else:
-            decision = "NO CHANGE"
+    selection = select_candidate(cfg, bars, base_val, base_test)
+    status = selection["status"]
+    cand = selection.get("candidate")
+    bear: list[str] = []
+    if cand:
+        cand["thesis"] = make_thesis(cand, base_val, cfg["goals"])
+        cand["falsifier"] = make_falsifier(cand, base_test, cfg["goals"])
+        bear = bear_case(selection, base_val, base_test, cfg["goals"])
 
-        llm_text = None
-        if use_llm:
-            context = {
-                "goals": cfg["goals"],
-                "goal_checks": checks,
-                "ledger": lsummary,
-                "baseline_validation": base_val,
-                "baseline_test": base_test,
-                "selection_status": selection["status"],
-                "min_improvement_required": selection.get("min_improvement_required"),
-                "candidate": cand,
-                "bear_case": bear,
-                "memory_recall": recall,
-                "settled_this_cycle": settled,
-            }
-            llm_text = llm.reflect_report(context)
+    reviews_dir = state_paths(state_dir)["reviews"]
+    reviews_dir.mkdir(parents=True, exist_ok=True)
+    review_no = len(list(reviews_dir.glob("*-review-*.md"))) + 1
 
-        report_cfg = {**cfg, "mode": mode_used}  # report shows the mode used for this decision
-        report = _build_report(
+    mode_used = cfg["mode"]
+    applied = False
+    decision_entry = None
+    planned_cfg = None
+    planned_baseline = None
+    if status == "candidate" and mode_used == "write" and not risk_report.get("halted"):
+        applied = True
+        decision = "APPLIED"
+        planned_cfg = {**cfg}
+        planned_cfg["params"] = dict(cand["params"])
+        planned_cfg["version"] = int(cfg.get("version", 1)) + 1
+        # Single-shot manual gate: one approval applies at most one change.
+        planned_cfg["mode"] = "read_only"
+        planned_baseline = compute_baseline(planned_cfg, bars)
+        decision_entry = memory.build_decision_entry(
+            state_dir,
+            planned_cfg,
+            cand,
             review_no,
-            report_cfg,
-            baseline_before,
-            lsummary,
-            checks,
-            selection,
-            bear,
-            decision,
-            llm_text,
-            recall,
-            settled,
-            decision_entry,
+            bars,
+            cand["thesis"],
+            cand["falsifier"],
         )
-        date_tag = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-        report_path = reviews_dir / f"{review_no:03d}-review-{date_tag}.md"
-        report_path.write_text(report)
+    elif status == "candidate" and risk_report.get("halted"):
+        decision = "HALTED (risk kill switch engaged; clear with `resume` before applying)"
+    elif status == "candidate":
+        decision = (
+            "PROPOSED (read-only; flip `mode` to write and re-run review to apply)"
+        )
+    elif status == "gate_failed":
+        decision = "REJECTED BY OOS GATE"
+    else:
+        decision = "NO CHANGE"
 
-        history_entry = {
-            "ts": utc_now(),
-            "event": "review",
-            "review_no": review_no,
-            "mode": mode_used,
-            "decision": decision,
-            "applied": applied,
-            "strategy_version": cfg["version"],
-            "decision_id": decision_entry["id"] if decision_entry else None,
-            "settled": [o["decision"] for o in settled],
-            "candidate": (
-                {
-                    "variable": cand["variable"],
-                    "old": cand["old"],
-                    "new": cand["new"],
-                    "validation": cand["validation"],
-                    "test": cand.get("test"),
-                    "gate": cand.get("gate"),
-                }
-                if cand
-                else None
-            ),
-            "report": str(report_path),
+    llm_text = None
+    if use_llm:
+        context = {
+            "goals": cfg["goals"],
+            "goal_checks": checks,
+            "live_account": live_account,
+            "risk": risk_report,
+            "ledger": live_account,
+            "baseline_validation": base_val,
+            "baseline_test": base_test,
+            "selection_status": selection["status"],
+            "min_improvement_required": selection.get("min_improvement_required"),
+            "candidate": cand,
+            "bear_case": bear,
+            "memory_recall": recall,
+            "settled_this_cycle": settled,
         }
+        llm_text = llm.reflect_report(context)
+
+    report_cfg = {
+        **(planned_cfg if applied and planned_cfg is not None else cfg),
+        "mode": mode_used,
+    }  # report shows the mode used for this decision
+    report = _build_report(
+        review_no,
+        report_cfg,
+        baseline_before,
+        live_account,
+        risk_report,
+        checks,
+        selection,
+        bear,
+        decision,
+        llm_text,
+        recall,
+        settled,
+        decision_entry,
+    )
+    date_tag = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    report_path = reviews_dir / f"{review_no:03d}-review-{date_tag}.md"
+
+    history_entry = {
+        "ts": utc_now(),
+        "event": "review",
+        "review_no": review_no,
+        "mode": mode_used,
+        "decision": decision,
+        "applied": applied,
+        "strategy_version": (
+            planned_cfg["version"] if applied and planned_cfg else cfg["version"]
+        ),
+        "decision_id": decision_entry["id"] if decision_entry else None,
+        "settled": [o["decision"] for o in settled],
+        "live_account": {
+            "fills": live_account.get("fills", 0),
+            "equity": live_account.get("equity", 0),
+            "net_pnl": live_account.get("net_pnl", 0),
+            "total_return_pct": live_account.get("total_return_pct", 0),
+            "return_last_30d_pct": live_account.get("return_last_30d_pct", 0),
+            "sharpe": live_account.get("sharpe", 0),
+            "max_drawdown_pct": live_account.get("max_drawdown_pct", 0),
+        },
+        "candidate": (
+            {
+                "variable": cand["variable"],
+                "old": cand["old"],
+                "new": cand["new"],
+                "validation": cand["validation"],
+                "test": cand.get("test"),
+                "gate": cand.get("gate"),
+            }
+            if cand
+            else None
+        ),
+        "report": str(report_path),
+    }
+    if applied and planned_cfg is not None and planned_baseline is not None:
+        promotion_id = f"promo-{review_no:03d}-v{planned_cfg['version']}"
+        history_entry["promotion_id"] = promotion_id
+        start_promotion(
+            state_dir,
+            {
+                "version": 1,
+                "id": promotion_id,
+                "status": "pending",
+                "created_at": utc_now(),
+                "review_no": review_no,
+                "new_config": planned_cfg,
+                "baseline": planned_baseline,
+                "decision_entry": decision_entry,
+                "report_path": str(report_path),
+                "report_content": report,
+                "history_entry": history_entry,
+            },
+        )
+    else:
+        report_path.write_text(report)
         with open(state_paths(state_dir)["history"], "a") as f:
             f.write(json.dumps(history_entry) + "\n")
 
-        return {
-            "review_no": review_no,
-            "decision": decision,
-            "applied": applied,
-            "status": status,
-            "decision_id": decision_entry["id"] if decision_entry else None,
-            "settled": settled,
-            "candidate": (
-                {
-                    k: cand[k]
-                    for k in ("variable", "old", "new", "validation", "test", "gate", "thesis", "falsifier")
-                }
-                if cand
-                else None
-            ),
-            "report": str(report_path),
-        }
+    return {
+        "review_no": review_no,
+        "decision": decision,
+        "applied": applied,
+        "status": status,
+        "decision_id": decision_entry["id"] if decision_entry else None,
+        "settled": settled,
+        "goal_checks": checks,
+        "live_account": live_account,
+        "risk": risk_report,
+        "candidate": (
+            {
+                k: cand[k]
+                for k in ("variable", "old", "new", "validation", "test", "gate", "thesis", "falsifier")
+            }
+            if cand
+            else None
+        ),
+        "report": str(report_path),
+    }
