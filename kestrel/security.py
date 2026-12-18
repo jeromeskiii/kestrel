@@ -23,6 +23,8 @@ SECRET_FIELD_NAMES = {
     "passphrase",
     "withdrawal_key",
     "private_key",
+    "hyperliquid_private_key",
+    "hyperliquid_api_private_key",
 }
 
 
@@ -100,20 +102,52 @@ def is_ip_allowed(ip, entries) -> bool:
     )
 
 
-def _secret_env_var(sec: dict, name: str) -> str:
+def _secret_env_var(sec: dict, name: str, cfg: dict | None = None) -> str:
     key = name.lower()
     if key in ("api_key", "key"):
         return str(sec.get("api_key_env", "KESTREL_API_KEY"))
     if key in ("api_secret", "secret"):
         return str(sec.get("api_secret_env", "KESTREL_API_SECRET"))
+    if key in ("hyperliquid_private_key", "hyperliquid_api_private_key"):
+        exec_cfg = (cfg or {}).get("execution", {}) or {}
+        return str(
+            exec_cfg.get(
+                "hyperliquid_private_key_env",
+                "KESTREL_HYPERLIQUID_API_PRIVATE_KEY",
+            )
+        )
+    if key in ("hyperliquid_account_address", "hyperliquid_account"):
+        return hyperliquid_account_env(cfg)
     return str(sec.get(name.upper(), name.upper()))
 
 
-def load_secret(cfg: dict | None, name: str, *, env=None, run=None) -> str | None:
-    """Load one API secret from env or macOS Keychain; never from config."""
+def hyperliquid_account_env(cfg: dict | None = None) -> str:
+    exec_cfg = (cfg or {}).get("execution", {}) or {}
+    return str(
+        exec_cfg.get(
+            "hyperliquid_account_env", "KESTREL_HYPERLIQUID_ACCOUNT_ADDRESS"
+        )
+    )
+
+
+def is_hyperliquid_configured(cfg: dict | None) -> bool:
+    exec_cfg = (cfg or {}).get("execution", {}) or {}
+    return (
+        str(exec_cfg.get("broker", "")).strip().lower() == "hyperliquid"
+        or str(exec_cfg.get("venue", "")).strip().lower() == "hyperliquid"
+    )
+
+
+def _load_from_source(
+    cfg: dict | None,
+    name: str,
+    env_var: str,
+    *,
+    env=None,
+    run=None,
+) -> str | None:
     sec = security_cfg(cfg)
     source = str(sec.get("api_key_source", "env")).strip().lower()
-    env_var = _secret_env_var(sec, name)
     if source == "env":
         source_env = env if env is not None else os.environ
         value = source_env.get(env_var)
@@ -157,10 +191,28 @@ def load_secret(cfg: dict | None, name: str, *, env=None, run=None) -> str | Non
     )
 
 
+def load_secret(cfg: dict | None, name: str, *, env=None, run=None) -> str | None:
+    """Load one API secret from env or macOS Keychain; never from config."""
+    sec = security_cfg(cfg)
+    env_var = _secret_env_var(sec, name, cfg)
+    return _load_from_source(cfg, name, env_var, env=env, run=run)
+
+
 def load_api_credentials(cfg: dict | None, *, env=None, run=None) -> dict:
     return {
         "api_key": load_secret(cfg, "api_key", env=env, run=run),
         "api_secret": load_secret(cfg, "api_secret", env=env, run=run),
+    }
+
+
+def load_hyperliquid_credentials(cfg: dict | None, *, env=None, run=None) -> dict:
+    return {
+        "account_address": load_secret(
+            cfg, "hyperliquid_account_address", env=env, run=run
+        ),
+        "private_key": load_secret(
+            cfg, "hyperliquid_private_key", env=env, run=run
+        ),
     }
 
 
@@ -176,13 +228,18 @@ def credentials_status(cfg: dict | None, *, env=None) -> dict:
     sec = security_cfg(cfg)
     try:
         creds = load_api_credentials(cfg, env=env)
+        hl_creds = load_hyperliquid_credentials(cfg, env=env)
         present = bool(creds.get("api_key")) and bool(creds.get("api_secret"))
+        hl_present = bool(hl_creds.get("account_address")) and bool(
+            hl_creds.get("private_key")
+        )
     except SecurityError as exc:
         return {
             "source": sec.get("api_key_source"),
             "api_key_env": sec.get("api_key_env"),
             "api_secret_env": sec.get("api_secret_env"),
             "present": False,
+            "hyperliquid_present": False,
             "error": str(exc),
         }
     return {
@@ -192,6 +249,9 @@ def credentials_status(cfg: dict | None, *, env=None) -> dict:
         "present": present,
         "api_key_present": bool(creds.get("api_key")),
         "api_secret_present": bool(creds.get("api_secret")),
+        "hyperliquid_present": hl_present,
+        "hyperliquid_account_present": bool(hl_creds.get("account_address")),
+        "hyperliquid_private_key_present": bool(hl_creds.get("private_key")),
     }
 
 
@@ -282,11 +342,20 @@ def security_issues(
             )
 
     if require_credentials:
-        creds = load_api_credentials(cfg, env=env)
-        if not creds.get("api_key") or not creds.get("api_secret"):
-            issues.append(
-                f"missing API credentials in configured secret source ({source})"
-            )
+        if is_hyperliquid_configured(cfg):
+            creds = load_hyperliquid_credentials(cfg, env=env)
+            if not creds.get("account_address") or not creds.get("private_key"):
+                issues.append(
+                    "missing Hyperliquid API credentials in configured secret "
+                    f"source ({source}): set {hyperliquid_account_env(cfg)} and "
+                    f"{_secret_env_var(sec, 'hyperliquid_private_key', cfg)}"
+                )
+        else:
+            creds = load_api_credentials(cfg, env=env)
+            if not creds.get("api_key") or not creds.get("api_secret"):
+                issues.append(
+                    f"missing API credentials in configured secret source ({source})"
+                )
     return issues
 
 

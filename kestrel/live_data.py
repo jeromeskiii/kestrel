@@ -96,10 +96,10 @@ def refresh_market_data(
     }
 
     if fetch_fn is None:
-        if source not in ("binance", "coinbase", "auto"):
+        if source not in ("binance", "coinbase", "hyperliquid", "auto"):
             msg = (
                 f"cannot refresh data for source {source!r}; "
-                "set data.source to binance or coinbase"
+                "set data.source to binance, coinbase, or hyperliquid"
             )
             report["error"] = msg
             _save_data_status(state_dir, report)

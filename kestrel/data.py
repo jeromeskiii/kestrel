@@ -390,6 +390,86 @@ def fetch_coinbase(
     return bars
 
 
+_HYPERLIQUID_API_URL = "https://api.hyperliquid.xyz"
+_HYPERLIQUID_INTERVALS = {
+    "1m", "3m", "5m", "15m", "30m", "1h", "2h", "4h", "8h", "12h",
+    "1d", "3d", "1w", "1M",
+}
+
+
+def fetch_hyperliquid(
+    symbol: str = "BTC",
+    interval: str = "1d",
+    limit: int = 1000,
+    *,
+    closed_only: bool = True,
+    now=None,
+    base_url: str | None = None,
+) -> list[Bar]:
+    """Fetch closed Hyperliquid candles (perps coin name, e.g. BTC)."""
+    limit = int(limit)
+    if limit <= 0:
+        return []
+    if interval not in _HYPERLIQUID_INTERVALS:
+        raise ValueError(
+            f"unsupported Hyperliquid interval {interval!r}; "
+            f"choose from {sorted(_HYPERLIQUID_INTERVALS)}"
+        )
+    sec = 30 * 86400 if interval == "1M" else interval_seconds(interval)
+    now_naive = normalize_utc(now) if now is not None else utc_now_dt()
+    now_ms = int(now_naive.replace(tzinfo=timezone.utc).timestamp() * 1000)
+    start_ms = now_ms - (limit + 2) * sec * 1000
+    url = (base_url or _HYPERLIQUID_API_URL).rstrip("/") + "/info"
+    body = json.dumps(
+        {
+            "type": "candleSnapshot",
+            "req": {
+                "coin": str(symbol),
+                "interval": interval,
+                "startTime": int(start_ms),
+                "endTime": int(now_ms),
+            },
+        }
+    ).encode()
+    req = urllib.request.Request(
+        url,
+        data=body,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        raw = json.loads(resp.read().decode())
+    if isinstance(raw, dict):
+        if raw.get("error"):
+            raise RuntimeError(f"hyperliquid: {raw['error']}")
+        raw = raw.get("data", raw)
+    if not isinstance(raw, list):
+        raise RuntimeError(f"hyperliquid: unexpected candles response {raw!r}")
+    bars_by_ts: dict[datetime, Bar] = {}
+    for row in raw:
+        if not isinstance(row, dict):
+            continue
+        open_ms = int(row.get("t") or 0)
+        close_ms = int(row.get("T") or (open_ms + sec * 1000 - 1))
+        if closed_only and close_ms >= now_ms:
+            continue
+        ts = datetime.fromtimestamp(
+            open_ms / 1000, tz=timezone.utc
+        ).replace(tzinfo=None)
+        bars_by_ts[ts] = Bar(
+            ts=ts,
+            open=float(row["o"]),
+            high=float(row["h"]),
+            low=float(row["l"]),
+            close=float(row["c"]),
+            volume=float(row.get("v") or 0.0),
+        )
+    ordered = [bars_by_ts[ts] for ts in sorted(bars_by_ts)]
+    # Hyperliquid timestamps are ms, close time T is inclusive; drop anything
+    # still open and keep the most recent `limit` closed bars.
+    return ordered[-limit:]
+
+
 _COINBASE_GRANULARITY = {
     "1m": 60,
     "5m": 300,
@@ -409,11 +489,18 @@ def fetch_ohlcv(
     now=None,
     source: str = "auto",
 ) -> list[Bar]:
-    """Fetch public OHLCV data: Binance (paginated) with Coinbase fallback."""
+    """Fetch public OHLCV data: Binance/Coinbase fallback or Hyperliquid."""
     limit = int(limit)
     source = str(source or "auto").lower()
-    if source not in ("auto", "binance", "coinbase"):
+    if source not in ("auto", "binance", "coinbase", "hyperliquid"):
         raise ValueError(f"unknown data source: {source!r}")
+    if source == "hyperliquid":
+        return sorted(
+            fetch_hyperliquid(
+                symbol, interval, limit, closed_only=closed_only, now=now
+            ),
+            key=lambda b: b.ts,
+        )
     errors: list[str] = []
     if source in ("auto", "binance"):
         try:

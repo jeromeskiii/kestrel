@@ -73,7 +73,8 @@ feedback loop) and adds fixes for the brief's weaknesses:
 
 ## Quickstart
 
-Run from this `kestrel/` directory (stdlib only):
+Run from this `kestrel/` directory (core is stdlib-only; live Hyperliquid
+trading needs `pip install -r requirements.txt`):
 
 ```sh
 PY=python3
@@ -92,9 +93,9 @@ Or run `sh demo.sh` (uses `state-demo/`).
 
 ## Commands
 
-- `init [--data CSV] [--bars N] [--seed S] [--capital C] [--force] [--state DIR] [--tiny] [--ip-allowlist CIDRS] [--api-key-source env|keychain] [--source synthetic|file|binance|coinbase] [--venue retail_conservative|binance_spot|coinbase_spot|kraken_spot|binance_usdm|retail_futures] [--allow-short] [--symbol S] [--interval I] [--refresh] [--max-staleness-bars N]` — `--allow-short` is rejected on spot venues; futures/margin venues enable it plus funded shorting; `--tiny` sets $100 capital and tight caps
-- `fetch [SYMBOL] [--interval 1d] [--limit 1000] [--out data/x.csv] [--source auto|binance|coinbase]` — fetch closed bars only; Binance pages backwards via `endTime` past 1000 bars (Coinbase fallback single-page)
-- `refresh [--source binance|coinbase] [--symbol S] [--interval I] [--max-staleness-bars N] [--json]` — fetch closed bars into the state CSV, dedupe/gap-check, and fail closed if stale
+- `init [--data CSV] [--bars N] [--seed S] [--capital C] [--force] [--state DIR] [--tiny] [--ip-allowlist CIDRS] [--api-key-source env|keychain] [--source synthetic|file|binance|coinbase|hyperliquid] [--venue retail_conservative|binance_spot|coinbase_spot|kraken_spot|binance_usdm|retail_futures|hyperliquid] [--hyperliquid-network mainnet|testnet] [--allow-short] [--symbol S] [--interval I] [--refresh] [--max-staleness-bars N]` — `--allow-short` is rejected on spot venues; futures/margin venues enable it plus funded shorting; `--tiny` sets $100 capital and tight caps
+- `fetch [SYMBOL] [--interval 1d] [--limit 1000] [--out data/x.csv] [--source auto|binance|coinbase|hyperliquid]` — fetch closed bars only; Binance pages backwards via `endTime` past 1000 bars, Hyperliquid uses `candleSnapshot` (Coinbase fallback single-page)
+- `refresh [--source binance|coinbase|hyperliquid] [--symbol S] [--interval I] [--max-staleness-bars N] [--json]` — fetch closed bars into the state CSV, dedupe/gap-check, and fail closed if stale
 - `backtest [--window all|train|validation|test] [--json]`
 - `paper [--window test]` — legacy historical window simulation: replay `backtest_window()` and append new closed trades to `state/ledger.csv` (idempotent: trades already recorded are skipped). The live loop (`serve`/`run`/`live`) uses the position state machine and continuous account ledger instead.
 - `live [--bootstrap latest|all] [--refresh] [--source S] [--symbol S] [--interval I] [--json]` — advance the persistent live position state machine through newly closed bars once; its fills feed the continuous account ledger
@@ -302,7 +303,7 @@ the venue and models the relevant costs:
   and `review` validate the same contract; review's candidate grid excludes
   `allow_short=true` candidates on spot.
 - **Futures/margin mode:** set `execution.market_type` to `"futures"` or
-  `"margin"` (or initialize with `--venue binance_usdm|retail_futures
+  `"margin"` (or initialize with `--venue hyperliquid|binance_usdm|retail_futures
   --allow-short`). Shorts are allowed and funding is modeled with signed
   `execution.funding_bps_per_day` (positive => longs pay shorts; negative =>
   shorts pay longs) accrued per elapsed bar-day on open notional:
@@ -325,9 +326,22 @@ the venue and models the relevant costs:
   | `kraken_spot` | spot | 26 bps | 10 bps | n/a |
   | `binance_usdm` | futures | 5 bps | 5 bps | 3 bps/day |
   | `retail_futures` | futures | 10 bps | 10 bps | 3 bps/day |
+  | `hyperliquid` | futures | 4.5 bps | 5 bps | 3 bps/day |
 
-  Actual account tiers differ (VIP level, maker/taker, BNB discounts); edit
-  `costs.fee_bps`/`costs.slippage_bps` or add a schedule to match your venue.
+  Actual account tiers differ (VIP level, maker/taker, BNB/staking discounts);
+  edit `costs.fee_bps`/`costs.slippage_bps` or add a schedule to match your venue.
+- **Hyperliquid live adapter:** `--venue hyperliquid` sets
+  `execution.broker="hyperliquid"`, `market_type="futures"`,
+  `quote_currency="USDC"`, and defaults to `testnet` unless
+  `--hyperliquid-network mainnet` is passed. Credentials come from
+  `KESTREL_HYPERLIQUID_ACCOUNT_ADDRESS` (main/owner address) and
+  `KESTREL_HYPERLIQUID_API_PRIVATE_KEY` (approved agent/API wallet private
+  key; trade-only, no withdrawal). The adapter signs orders with the
+  `hyperliquid-python-sdk`, maps Kestrel client ids to deterministic cloids,
+  routes protective stop/take-profit trigger orders, and persists
+  oid/cloid metadata in `state/hyperliquid.json`. In Hyperliquid broker mode
+  the live state machine submits real bracket orders and cancels the resting
+  sibling when an exchange-side stop/take-profit fills.
 
 ## Ops and security
 
@@ -337,7 +351,9 @@ the venue and models the relevant costs:
   fields in config (`api_key`, `api_secret`, `secret`, `password`, etc.) are
   rejected, credentials are never printed (status is presence/redacted only),
   and `security-check --require-keys` verifies they exist without exposing
-  values.
+  values. For Hyperliquid, require-keys checks `KESTREL_HYPERLIQUID_ACCOUNT_ADDRESS`
+  and `KESTREL_HYPERLIQUID_API_PRIVATE_KEY` (or the configured env names) from
+  the same env/keychain source.
 - **Trade-only permissions, no withdrawal:** `security.trade_only=true` and
   `security.withdrawal_enabled=false` are enforced; env permission metadata
   containing withdraw/transfer/payout scopes is rejected.
@@ -495,8 +511,10 @@ live loop with a persistent state machine stored in `state/live_state.json`.
 (`get_instrument`, `get_balances`, `get_positions`, `get_open_orders`,
 `get_order`, `place_order`, `cancel_order`) and ships `PaperBroker`, a
 persistent simulated broker storing its account state in `state/broker.json`.
-No live exchange adapter is included yet; implement `BrokerAdapter` and pass it
-to `ExecutionEngine` (or wire it into `build_engine`) to go live.
+`kestrel/hyperliquid.py` implements a live `HyperliquidBroker` (signed via
+`hyperliquid-python-sdk`) wired into `build_engine` when
+`execution.broker="hyperliquid"`; credentials are required only for the live
+broker path, so paper/backtest/review remain usable offline.
 
 ```sh
 # Place an entry with protective stop-loss and take-profit
@@ -550,34 +568,43 @@ docker build -t kestrel .
 docker run -v "$PWD/state:/app/state" -v "$PWD/data:/app/data" kestrel
 ```
 
-On first boot (no `state/config.json`) the entrypoint fetches closed Binance
-daily bars into `data/btc.csv`, runs `init --tiny --source binance --refresh
---venue binance_spot` (read-only strategy mode), then starts `serve
---interval-hours 24`. Mount `state/` always and `data/` to keep the CSV across
-container recreation. Override `KESTREL_SYMBOL`, `KESTREL_INTERVAL`,
-`KESTREL_SOURCE`, `KESTREL_VENUE`, `KESTREL_FETCH_LIMIT`,
-`KESTREL_IP_ALLOWLIST` (current public IP/CIDR) and `KESTREL_SERVE_INTERVAL_HOURS`
-as needed. `serve` runs the live cycle once per interval (read-only until you
+On first boot (no `state/config.json`) the entrypoint fetches closed
+Hyperliquid daily candles into `data/hl_btc.csv`, runs `init --tiny --source
+hyperliquid --venue hyperliquid --hyperliquid-network testnet` (read-only
+strategy mode), then starts `serve --interval-hours 24`. Set
+`KESTREL_HYPERLIQUID_ACCOUNT_ADDRESS` and `KESTREL_HYPERLIQUID_API_PRIVATE_KEY`
+in the service environment; switch `KESTREL_HYPERLIQUID_NETWORK=mainnet` only
+after testnet verification. Mount `state/` always and `data/` to keep the CSV
+across container recreation. Override `KESTREL_SYMBOL`, `KESTREL_INTERVAL`,
+`KESTREL_SOURCE`, `KESTREL_VENUE`, `KESTREL_HYPERLIQUID_NETWORK`,
+`KESTREL_FETCH_LIMIT`, `KESTREL_IP_ALLOWLIST` (current public IP/CIDR) and
+`KESTREL_SERVE_INTERVAL_HOURS` as needed. `serve` runs the live cycle once per interval (read-only until you
 set `write`). `.dockerignore` keeps `.git/`, local `state/`, CSV data and caches
 out of the image build context.
 
 ## Limits
 
-- The execution layer ships a broker adapter interface and a simulated
-  `PaperBroker`; a live exchange/broker adapter is not implemented yet. The
-  paper broker models quote-currency balances and signed positions (no margin
-  or multi-asset settlement), and resting stop-loss/take-profit orders are not
-  linked as OCO (one triggering does not automatically cancel the other; the
-  engine cancels a sibling only when it triggers during placement).
-- Live data refresh covers Binance pagination and Coinbase's single page (~350
-  bars); exchange auth/rate-limit backoff is not implemented, and synthetic
+- The execution layer ships `PaperBroker` and `HyperliquidBroker` (perps).
+  The paper broker models quote-currency balances and signed positions (no
+  margin or multi-asset settlement), and resting stop-loss/take-profit orders
+  are not linked as OCO on either venue when placed manually (one triggering
+  does not automatically cancel the other; the live broker-mode loop cancels
+  the sibling after detecting a protective fill, and placement cancels a
+  sibling if it triggers immediately).
+- Live data refresh covers Binance pagination, Hyperliquid `candleSnapshot`,
+  and Coinbase's single page (~350 bars); exchange auth/rate-limit backoff is
+  not implemented, and synthetic
   demo data intentionally skips the live freshness gate. Historical `paper`/
   `backtest` CSV runs are not staleness-gated; `serve`/`run`/`order` are.
-- The live position state machine is a simulated portfolio with close-based
-  fills and OHLC-triggered resting protective orders in `live_state.json`; its
-  fills feed the continuous account journal, but its resting protective orders
-  are not yet routed through `ExecutionEngine`/`PaperBroker` (`broker.json`)
-  or reconciled against broker order state.
+- In paper mode the live position state machine is a simulated portfolio with
+  close-based fills and OHLC-triggered resting protective orders in
+  `live_state.json`; in Hyperliquid broker mode it submits real bracket orders
+  through `ExecutionEngine` and syncs position/open orders from broker truth.
+  Hyperliquid account funding is not yet ingested from `userFunding` into the
+  continuous fill ledger (backtest/live-state models use fixed
+  `funding_bps_per_day`); exchange-side funding is included in the broker's
+  reported equity but not realized-fill P&L. Live broker mode catches up by
+  trading only the newest closed bar after downtime.
 - Both `PaperBroker` fills (`source=broker`) and live state machine fills
   (`source=live_state`) can feed the same account journal; if an operator runs
   manual `order` CLI trades concurrently with the live strategy, their P&L is
