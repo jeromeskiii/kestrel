@@ -1071,6 +1071,7 @@ class ExecutionEngine:
             )
             if (
                 cid
+                and not str(cid).startswith("hl-")
                 and cid not in open_by_cid
                 and cid not in local_orders
                 and cid not in recovered_cids

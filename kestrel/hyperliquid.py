@@ -216,11 +216,15 @@ class HyperliquidBroker(BrokerAdapter):
         filled_qty: float | None = None,
         avg_fill_price: float | None = None,
         cloid_only: bool = False,
+        cloid_unsupported: bool | None = None,
     ) -> None:
         entry = self._state["orders"].setdefault(client_order_id, {})
         if cloid:
             entry["cloid"] = cloid
             self._state["cloid_to_cid"][cloid] = client_order_id
+            entry.pop("cloid_unsupported", None)
+        if cloid_unsupported is not None:
+            entry["cloid_unsupported"] = bool(cloid_unsupported)
         if oid is not None:
             entry["oid"] = str(oid)
             self._state["oid_to_cid"][str(oid)] = client_order_id
@@ -372,6 +376,8 @@ class HyperliquidBroker(BrokerAdapter):
 
     def _has_real_cloid(self, client_order_id: str) -> bool:
         entry = self._state.get("orders", {}).get(client_order_id) or {}
+        if entry.get("cloid_unsupported"):
+            return False
         if entry.get("cloid"):
             return True
         cid = str(client_order_id or "")
@@ -411,6 +417,54 @@ class HyperliquidBroker(BrokerAdapter):
         return px if px > 0 else None
 
     def get_balances(self) -> dict[str, dict[str, float]]:
+        # Unified accounts keep USDC collateral in the spot balance and
+        # borrow it against perp positions, so clearinghouseState alone
+        # under-reports equity (or shows 0 when flat).
+        try:
+            web = self._post_info(
+                {"type": "webData3", "user": self.account_address}
+            )
+        except Exception:  # noqa: BLE001
+            web = None
+        abstraction = ""
+        if isinstance(web, dict):
+            abstraction = str(
+                ((web.get("userState") or {}).get("abstraction")) or ""
+            )
+        if abstraction == "unifiedAccount":
+            spot = self._post_info(
+                {"type": "spotClearinghouseState", "user": self.account_address}
+            )
+            if isinstance(spot, dict):
+                available_by_token = {}
+                for entry in spot.get("tokenToAvailableAfterMaintenance") or []:
+                    if isinstance(entry, (list, tuple)) and len(entry) == 2:
+                        try:
+                            available_by_token[int(entry[0])] = _d(entry[1])
+                        except (TypeError, ValueError):
+                            pass
+                for bal in spot.get("balances") or []:
+                    if not isinstance(bal, dict):
+                        continue
+                    if str(bal.get("coin") or "").upper() not in ("USDC", "USDT"):
+                        continue
+                    total = _d(bal.get("total"))
+                    hold = _d(bal.get("hold"))
+                    token = bal.get("token", 0)
+                    try:
+                        token = int(token)
+                    except (TypeError, ValueError):
+                        token = 0
+                    free = available_by_token.get(token, max(0.0, total - hold))
+                    free = max(0.0, min(free, total)) if total > 0 else max(0.0, free)
+                    locked = max(0.0, total - free)
+                    return {
+                        "USDC": {
+                            "free": round(free, 8),
+                            "locked": round(locked, 8),
+                            "total": round(total, 8),
+                        }
+                    }
         data = self._post_info(
             {"type": "clearinghouseState", "user": self.account_address}
         )
@@ -663,7 +717,11 @@ class HyperliquidBroker(BrokerAdapter):
             meta_cid = self._lookup_cid(oid=oid)
             cloid = row.get("cloid")
             if not meta_cid and cloid:
-                meta_cid = self._lookup_cid(cloid=cloid)
+                meta_cid = self._lookup_cid(cloid=cloid) or cloid_to_client_order_id(
+                    cloid
+                )
+                if meta_cid is None:
+                    meta_cid = str(cloid)
             meta = self._state.get("orders", {}).get(meta_cid or "") or {}
             rx = str(row.get("dir") or "")
             reduce_only = bool(
@@ -771,23 +829,45 @@ class HyperliquidBroker(BrokerAdapter):
         except Exception:  # noqa: BLE001 - tests may inject a fake exchange
             hl_cloid = cloid
         coin = self._coin(request.symbol)
-        try:
-            response = self.exchange.order(
-                coin,
-                request.side == "buy",
-                qty,
-                limit_px,
-                order_type_wire,
-                reduce_only=bool(request.reduce_only),
-                cloid=hl_cloid,
-            )
-        except Exception as exc:  # noqa: BLE001
-            raise self._exchange_error(exc) from exc
+
+        def _send(cloid_arg):
+            try:
+                return self.exchange.order(
+                    coin,
+                    request.side == "buy",
+                    qty,
+                    limit_px,
+                    order_type_wire,
+                    reduce_only=bool(request.reduce_only),
+                    cloid=cloid_arg,
+                )
+            except Exception as exc:  # noqa: BLE001
+                raise self._exchange_error(exc) from exc
+
+        response = _send(hl_cloid)
+        used_cloid = cloid
+        cloid_unsupported = False
         if not isinstance(response, dict):
             raise TransientBrokerError(f"unexpected Hyperliquid response: {response!r}")
         if response.get("status") != "ok":
-            message = response.get("response") or response.get("error") or response
-            raise OrderRejectedError(f"Hyperliquid rejected order: {message}")
+            message = str(response.get("response") or response.get("error") or response)
+            # Some accounts (e.g. unified accounts on testnet) reject cloid
+            # signatures with a phantom signer error; retry without a cloid
+            # and track the returned oid instead.
+            if (
+                "does not exist" in message.lower()
+                and ("wallet" in message.lower() or "user" in message.lower())
+            ):
+                response = _send(None)
+                used_cloid = None
+                cloid_unsupported = True
+                if not isinstance(response, dict):
+                    raise TransientBrokerError(
+                        f"unexpected Hyperliquid response: {response!r}"
+                    )
+            if response.get("status") != "ok":
+                message = response.get("response") or response.get("error") or response
+                raise OrderRejectedError(f"Hyperliquid rejected order: {message}")
         data = (response.get("response") or {}).get("data") or {}
         statuses = data.get("statuses") or []
         if not statuses:
@@ -807,12 +887,13 @@ class HyperliquidBroker(BrokerAdapter):
             status = "filled" if filled_qty >= qty - _EPS else "canceled"
             self._remember_order(
                 request.client_order_id,
-                cloid=cloid,
+                cloid=used_cloid,
                 oid=oid,
                 request=request,
                 status=status,
                 filled_qty=filled_qty,
                 avg_fill_price=avg_px,
+                cloid_unsupported=cloid_unsupported,
             )
             return Order(
                 client_order_id=request.client_order_id,
@@ -835,11 +916,12 @@ class HyperliquidBroker(BrokerAdapter):
             oid = resting.get("oid")
             self._remember_order(
                 request.client_order_id,
-                cloid=cloid,
+                cloid=used_cloid,
                 oid=oid,
                 request=request,
                 status="open",
                 filled_qty=0.0,
+                cloid_unsupported=cloid_unsupported,
             )
             return Order(
                 client_order_id=request.client_order_id,
@@ -860,12 +942,16 @@ class HyperliquidBroker(BrokerAdapter):
         if item == "waitingForTrigger" or (
             isinstance(item, dict) and "waitingForTrigger" in item
         ):
+            wt = item.get("waitingForTrigger") if isinstance(item, dict) else None
+            oid = wt.get("oid") if isinstance(wt, dict) else None
             self._remember_order(
                 request.client_order_id,
-                cloid=cloid,
+                cloid=used_cloid,
+                oid=oid,
                 request=request,
                 status="open",
                 filled_qty=0.0,
+                cloid_unsupported=cloid_unsupported,
             )
             return Order(
                 client_order_id=request.client_order_id,
@@ -874,7 +960,7 @@ class HyperliquidBroker(BrokerAdapter):
                 order_type=request.order_type,
                 quantity=qty,
                 price=request.price if request.price is not None else limit_px,
-                order_id=None,
+                order_id=None if oid is None else str(oid),
                 filled_qty=0.0,
                 avg_fill_price=None,
                 status="open",

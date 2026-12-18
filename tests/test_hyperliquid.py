@@ -406,6 +406,29 @@ class HyperliquidBrokerTests(unittest.TestCase):
             self.assertEqual(orders[0].quantity, 0.25)
             self.assertEqual(broker.get_market_price("BTC"), 45000.0)
 
+    def test_reads_unified_account_collateral_from_spot_balance(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            info = FakeInfo()
+            info.payloads["clearinghouseState"] = {
+                "marginSummary": {"accountValue": "1.34", "totalMarginUsed": "0.67"},
+                "withdrawable": "0.0",
+                "assetPositions": [],
+            }
+            info.payloads["webData3"] = {
+                "userState": {"abstraction": "unifiedAccount"}
+            }
+            info.payloads["spotClearinghouseState"] = {
+                "balances": [
+                    {"coin": "USDC", "token": 0, "total": "1002.52", "hold": "1.34"}
+                ],
+                "tokenToAvailableAfterMaintenance": [[0, "1002.35"]],
+            }
+            broker = make_broker(tmp, info=info)
+            balances = broker.get_balances()
+            self.assertEqual(balances["USDC"]["total"], 1002.52)
+            self.assertEqual(balances["USDC"]["free"], 1002.35)
+            self.assertEqual(balances["USDC"]["locked"], 0.17)
+
     def test_filters_unmanaged_symbols_from_positions_orders_and_fills(self):
         with tempfile.TemporaryDirectory() as tmp:
             info = FakeInfo()
@@ -429,6 +452,28 @@ class HyperliquidBrokerTests(unittest.TestCase):
             self.assertEqual(set(broker.get_positions()), {"BTC"})
             self.assertEqual({o.symbol for o in broker.get_open_orders()}, {"BTC"})
             self.assertEqual({f.symbol for f in broker.get_fills()}, {"BTC"})
+
+    def test_place_order_retries_without_cloid_when_cloid_signer_rejected(self):
+        class CloidRejectExchange(FakeExchange):
+            def order(self, coin, is_buy, sz, limit_px, order_type, reduce_only=False, cloid=None):
+                if cloid is not None:
+                    self.calls.append({"coin": coin, "cloid": str(cloid)})
+                    return {
+                        "status": "err",
+                        "response": "User or API Wallet 0xdead does not exist.",
+                    }
+                return super().order(coin, is_buy, sz, limit_px, order_type, reduce_only, None)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            exchange = CloidRejectExchange()
+            broker = make_broker(tmp, exchange=exchange, info=FakeInfo())
+            order = broker.place_order(
+                OrderRequest("kst-0000000000000002", "BTC", "buy", "market", 0.0005, None, False, "entry")
+            )
+            self.assertEqual(order.status, "filled")
+            self.assertEqual(len(exchange.calls), 2)
+            self.assertEqual(exchange.calls[-1]["cloid"], "None")
+            self.assertFalse(broker._has_real_cloid("kst-0000000000000002"))
 
     def test_place_market_limit_and_trigger_orders(self):
         with tempfile.TemporaryDirectory() as tmp:
