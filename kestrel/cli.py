@@ -71,6 +71,7 @@ from .monitor import (
     run_monitor,
 )
 from .promotion import load_promotion_intent, reconcile_promotions
+from .regime import REGIME_ARMS, run_regime_research
 from .research import run_research_pipeline
 from .review import backtest_window, compute_baseline, run_review
 from .risk import (
@@ -538,6 +539,93 @@ def cmd_research(args) -> int:
                     f"    {arm_name:9s} trades={m['trades']:4d}  "
                     f"gross={m['avg_gross_bps']:7.2f}  cost={m['avg_cost_bps']:6.2f}  "
                     f"net={m['avg_net_bps']:7.2f}  t={m['naive_t']:5.2f}  "
+                    f"ci95=[{m['ci95_low']:7.2f}, {m['ci95_high']:7.2f}]"
+                )
+    return 0
+
+
+def cmd_regime(args) -> int:
+    """Read-only regime-conditioned trend test (realized-vol terciles, zero leakage)."""
+    cfg = load_config(args.state)
+    datasets = _parse_dataset_specs(args.dataset or [], cfg["data_path"])
+    cost_multiples = [float(x.strip()) for x in args.cost_multiples.split(",") if x.strip()]
+    if not cost_multiples or any(m <= 0 for m in cost_multiples):
+        print("cost-multiples must contain positive numbers")
+        return 1
+    try:
+        res = run_regime_research(
+            datasets,
+            cfg["params"],
+            cfg["costs"],
+            vol_window=args.vol_window,
+            n_folds=args.folds,
+            cost_multiples=cost_multiples,
+            funding_bps_per_day=funding_bps_per_day(cfg),
+            n_boot=args.bootstrap_iters,
+            seed=args.seed,
+        )
+    except ValueError as exc:
+        print(f"regime: {exc}")
+        return 1
+    if args.json:
+        print(json.dumps(res, indent=2))
+        return 0
+    print(
+        f"regime-conditioned trend  vol_window={res['vol_window']}  "
+        f"folds={res['n_folds']}  boot={res['bootstrap_iters']}  "
+        f"seed={res['seed']}  funding={res['funding_bps_per_day']:g} bps/day"
+    )
+    for asset in res["assets"]:
+        print(f"\n[{asset['name']}] bars={asset['bars']}")
+        print("  bucket attribution (causal prior-bar vol tercile, net bps/day):")
+        for b in ("low", "mid", "high", "all"):
+            m = asset["bucket_attribution"][b]
+            print(
+                f"    {b:4s}  days={m['days']:4d}  mean={m['mean_bps']:+7.3f}  "
+                f"ann={m['ann_pct']:+6.2f}%  vol={m['vol_pct']:5.2f}%  "
+                f"sharpe={m['sharpe']:+5.2f}  t={m['naive_t']:+5.2f}  "
+                f"boot_t={m['boot_t']:+5.2f}  "
+                f"ci95=[{m['ci95_low_bps']:+7.3f}, {m['ci95_high_bps']:+7.3f}]"
+            )
+        for mult_key, arms in asset["cost_stress"].items():
+            print(f"  entry-gated trades cost={mult_key}")
+            for arm_name in REGIME_ARMS:
+                m = arms[arm_name]
+                print(
+                    f"    {arm_name:9s} trades={m['trades']:4d}  "
+                    f"gross={m['avg_gross_bps']:7.2f}  cost={m['avg_cost_bps']:6.2f}  "
+                    f"net={m['avg_net_bps']:7.2f}  t={m['naive_t']:+5.2f}  "
+                    f"ci95=[{m['ci95_low']:7.2f}, {m['ci95_high']:7.2f}]"
+                )
+        print("  fold mean net bps/day by bucket (low / mid / high):")
+        for f in asset["folds"]:
+            ba = f["bucket_attribution"]
+            print(
+                f"    f{f['fold']} cutoffs=[{f['q33_ann_vol_pct']:5.1f}%, {f['q67_ann_vol_pct']:5.1f}%]  "
+                f"low={ba['low']['mean_bps']:+7.2f}({ba['low']['days']})  "
+                f"mid={ba['mid']['mean_bps']:+7.2f}({ba['mid']['days']})  "
+                f"high={ba['high']['mean_bps']:+7.2f}({ba['high']['days']})"
+            )
+    if len(res["assets"]) > 1:
+        print("\n[pooled across assets]")
+        print("  bucket attribution (net bps/day; correlated assets share window):")
+        for b in ("low", "mid", "high", "all"):
+            m = res["pooled"]["bucket_attribution"][b]
+            print(
+                f"    {b:4s}  days={m['days']:4d}  mean={m['mean_bps']:+7.3f}  "
+                f"ann={m['ann_pct']:+6.2f}%  vol={m['vol_pct']:5.2f}%  "
+                f"sharpe={m['sharpe']:+5.2f}  t={m['naive_t']:+5.2f}  "
+                f"boot_t={m['boot_t']:+5.2f}  "
+                f"ci95=[{m['ci95_low_bps']:+7.3f}, {m['ci95_high_bps']:+7.3f}]"
+            )
+        for mult_key, arms in res["pooled"]["cost_stress"].items():
+            print(f"  entry-gated trades cost={mult_key}")
+            for arm_name in REGIME_ARMS:
+                m = arms[arm_name]
+                print(
+                    f"    {arm_name:9s} trades={m['trades']:4d}  "
+                    f"gross={m['avg_gross_bps']:7.2f}  cost={m['avg_cost_bps']:6.2f}  "
+                    f"net={m['avg_net_bps']:7.2f}  t={m['naive_t']:+5.2f}  "
                     f"ci95=[{m['ci95_low']:7.2f}, {m['ci95_high']:7.2f}]"
                 )
     return 0
@@ -1680,6 +1768,24 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_research)
+    p = sub.add_parser(
+        "regime",
+        help="read-only regime-conditioned trend test (realized-vol terciles, zero leakage)",
+    )
+    _add_state(p)
+    p.add_argument(
+        "--dataset",
+        action="append",
+        default=[],
+        help="repeatable NAME=PATH (or PATH) CSV; defaults to state data_path",
+    )
+    p.add_argument("--vol-window", type=int, default=20, help="realized-vol lookback in bars")
+    p.add_argument("--folds", type=int, default=4)
+    p.add_argument("--cost-multiples", default="1,1.5,2", help="comma-separated cost stress multiples")
+    p.add_argument("--bootstrap-iters", type=int, default=1000)
+    p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_regime)
     p = sub.add_parser(
         "funding-fetch",
         help="fetch Hyperliquid funding history into daily funding CSVs",
