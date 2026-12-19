@@ -493,20 +493,26 @@ def cmd_edge_register(args) -> int:
         "broker": "paper",
         "comparison_arm": "gate_off replay of the same params on the same forward bars",
         "decision_rules": {
-            "evaluate_only_at_closed_trades": [50, 75],
-            "kill_if": "at any point once 30 or more trades are closed: mean net bps < 0 -> retire",
+            "evaluate_only_at_closed_trades": [30, 50, 75],
+            "kill_if": (
+                "at checkpoint 30 closed trades: mean net bps < 0 -> retire "
+                "(futility stop); at checkpoint 50 or 75 closed trades: "
+                "mean net bps <= 0, or promote_if not met at 75 -> retire"
+            ),
             "promote_if": (
-                "at a checkpoint (50 or 75 closed trades): mean net bps > 0, "
+                "at checkpoint 50 or 75 closed trades: mean net bps > 0, "
                 "t >= 2.2 (two-sided), and challenger mean net bps per closed trade > "
                 "gate_off mean net bps per closed trade on the same forward bars"
             ),
             "extend_if": (
-                "at 50 closed trades mean net bps > 0 but t < 2.2 -> continue to 75; "
-                "at 75 -> promote or retire, no further extension"
+                "at 30 closed trades: mean net bps >= 0 -> continue to 50; "
+                "at 50 closed trades: mean net bps > 0 and promote_if not met -> "
+                "continue to 75; at 75 -> promote or retire, no further extension"
             ),
             "no_interim_peeking": (
-                "no promote/retire judgment between checkpoints or before 50 closed "
-                "trades; interim stats may be logged but not acted on"
+                "no promote/retire judgment except at the fixed checkpoints "
+                "(30, 50, 75 closed trades); 30 is futility-only (cannot promote); "
+                "interim stats may be logged but not acted on"
             ),
             "gate_off_metric": (
                 "mean net bps per closed trade of the gate_off replay "

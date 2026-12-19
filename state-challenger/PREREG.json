@@ -34,11 +34,11 @@
   "broker": "paper",
   "comparison_arm": "gate_off replay of the same params on the same forward bars",
   "decision_rules": {
-    "evaluate_only_at_closed_trades": [50, 75],
-    "kill_if": "at any point once 30 or more trades are closed: mean net bps < 0 -> retire",
-    "promote_if": "at a checkpoint (50 or 75 closed trades): mean net bps > 0, t >= 2.2 (two-sided), and challenger mean net bps per closed trade > gate_off mean net bps per closed trade on the same forward bars",
-    "extend_if": "at 50 closed trades mean net bps > 0 but t < 2.2 -> continue to 75; at 75 -> promote or retire, no further extension",
-    "no_interim_peeking": "no promote/retire judgment between checkpoints or before 50 closed trades; interim stats may be logged but not acted on",
+    "evaluate_only_at_closed_trades": [30, 50, 75],
+    "kill_if": "at checkpoint 30 closed trades: mean net bps < 0 -> retire (futility stop); at checkpoint 50 or 75 closed trades: mean net bps <= 0, or promote_if not met at 75 -> retire",
+    "promote_if": "at checkpoint 50 or 75 closed trades: mean net bps > 0, t >= 2.2 (two-sided), and challenger mean net bps per closed trade > gate_off mean net bps per closed trade on the same forward bars",
+    "extend_if": "at 30 closed trades: mean net bps >= 0 -> continue to 50; at 50 closed trades: mean net bps > 0 and promote_if not met -> continue to 75; at 75 -> promote or retire, no further extension",
+    "no_interim_peeking": "no promote/retire judgment except at the fixed checkpoints (30, 50, 75 closed trades); 30 is futility-only (cannot promote); interim stats may be logged but not acted on",
     "gate_off_metric": "mean net bps per closed trade of the gate_off replay (min_edge_cost_multiple=0, same params) over the same forward bars; total return is reported but not part of the rule",
     "frozen": "no rule changes after the first counted trade (opened after last_bar_ts, excluding the registration-bar trade); amendments only before it, each logged in amendments"
   },
@@ -48,6 +48,18 @@
       "counted_trades_so_far": 0,
       "reason": "external review before any counted trade: replaced open-ended '50+' (repeated peeking) and 't >= 2' with fixed checkpoints at 50 and 75 and t >= 2.2; added middle-case rule (extend to 75), no-peek rule, explicit gate_off metric, and this amendment log",
       "previous_promote_if": "at 50+ closed trades: mean net bps > 0, t >= 2, and mean net bps above the gate_off replay on the same bars"
+    },
+    {
+      "at": "2026-12-19",
+      "counted_trades_so_far": 0,
+      "reason": "resolve contradiction between kill_if (30+) and no_interim_peeking (before 50), remove open-ended peeking on the futility stop by fixing checkpoints at [30, 50, 75], and close boundary cases at 50/75",
+      "previous_decision_rules": {
+        "evaluate_only_at_closed_trades": [50, 75],
+        "kill_if": "at any point once 30 or more trades are closed: mean net bps < 0 -> retire",
+        "promote_if": "at a checkpoint (50 or 75 closed trades): mean net bps > 0, t >= 2.2 (two-sided), and challenger mean net bps per closed trade > gate_off mean net bps per closed trade on the same forward bars",
+        "extend_if": "at 50 closed trades mean net bps > 0 but t < 2.2 -> continue to 75; at 75 -> promote or retire, no further extension",
+        "no_interim_peeking": "no promote/retire judgment between checkpoints or before 50 closed trades; interim stats may be logged but not acted on"
+      }
     }
   ]
 }

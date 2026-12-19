@@ -156,6 +156,10 @@ class RegisterChallengerTests(unittest.TestCase):
             prereg = json.loads((dest / "PREREG.json").read_text())
             self.assertEqual(len(prereg["data_sha256"]), 64)
             self.assertEqual(prereg["data_bars"], 400)
+            rules = prereg["decision_rules"]
+            self.assertEqual(rules["evaluate_only_at_closed_trades"], [30, 50, 75])
+            self.assertNotIn("at any point", rules["kill_if"])
+            self.assertIn("futility-only", rules["no_interim_peeking"])
 
             # A second registration must refuse, so a pre-registration is never replaced.
             self.assertEqual(cmd_edge_register(args), 1)
