@@ -665,6 +665,18 @@ across container recreation. Override `KESTREL_SYMBOL`, `KESTREL_INTERVAL`,
 set `write`). `.dockerignore` keeps `.git/`, local `state/`, CSV data and caches
 out of the image build context.
 
+### Local macOS watchdog
+
+A bare `nohup serve` has no supervisor. `ops/serve-watchdog.sh` restarts the
+champion `serve --state state` daemon only when no such python process
+exists; a running daemon is never touched. If `state/serve.log` is silent for
+over 26h while the process is alive, it warns and does not restart (a hung
+process is not killed automatically). `ops/com.kestrel.serve-watchdog.plist`
+is a LaunchAgent that runs it at login and hourly, writing problem output to
+`state/watchdog.log`. Install with `cp` into `~/Library/LaunchAgents/` and
+`launchctl bootstrap gui/$(id -u) <plist>`. A LaunchAgent starts at user
+login, not boot, so serve returns only after login.
+
 ## Limits
 
 - The execution layer ships `PaperBroker` and `HyperliquidBroker` (perps).
