@@ -62,6 +62,7 @@ from .monitor import (
     run_monitor,
 )
 from .promotion import load_promotion_intent, reconcile_promotions
+from .research import run_research_pipeline
 from .review import backtest_window, compute_baseline, run_review
 from .risk import (
     RiskError,
@@ -456,6 +457,80 @@ def cmd_edge(args) -> int:
             f"  {name:9s} trades={arm['trades']:4d}  "
             f"avg_gross_bps={arm['avg_gross_bps']:8.2f}  avg_net_bps={arm['avg_net_bps']:8.2f}"
         )
+    return 0
+
+
+def _parse_dataset_specs(specs: list[str], fallback_path: str) -> list[tuple[str, list]]:
+    if not specs:
+        path = Path(fallback_path)
+        return [(path.stem, load_csv(str(path)))]
+    out: list[tuple[str, list]] = []
+    for raw in specs:
+        if "=" in raw:
+            name, path_text = raw.split("=", 1)
+            name = name.strip() or Path(path_text).stem
+        else:
+            path_text = raw
+            name = Path(path_text).stem
+        out.append((name, load_csv(path_text.strip())))
+    return out
+
+
+def cmd_research(args) -> int:
+    """Read-only offline research pipeline (walk-forward, multi-asset, cost stress, bootstrap)."""
+    cfg = load_config(args.state)
+    datasets = _parse_dataset_specs(args.dataset or [], cfg["data_path"])
+    cost_multiples = [float(x.strip()) for x in args.cost_multiples.split(",") if x.strip()]
+    if not cost_multiples:
+        print("cost-multiples must contain at least one positive number")
+        return 1
+    res = run_research_pipeline(
+        datasets,
+        cfg["params"],
+        cfg["costs"],
+        horizon=args.horizon,
+        n_folds=args.folds,
+        cost_multiples=cost_multiples,
+        funding_bps_per_day=funding_bps_per_day(cfg),
+        n_boot=args.bootstrap_iters,
+        seed=args.seed,
+    )
+    if args.json:
+        print(json.dumps(res, indent=2))
+        return 0
+    print(
+        f"research pipeline  horizon={res['horizon']}  folds={res['n_folds']}  "
+        f"boot={res['n_boot']}  seed={res['seed']}"
+    )
+    for asset in res["assets"]:
+        sb = asset["slope_bootstrap"]
+        print(
+            f"\n[{asset['name']}] bars={asset['bars']}  "
+            f"slope={sb['slope']:.4f}  naive_t={sb['naive_t']:.2f}  "
+            f"boot_se={sb['boot_se']:.4f}  boot_t={sb['boot_t']:.2f}  "
+            f"ci95=[{sb['ci95_low']:.4f}, {sb['ci95_high']:.4f}]  "
+            f"spans_zero={sb['spans_zero']}"
+        )
+        for mult_key, arms in asset["cost_stress"].items():
+            print(f"  cost={mult_key}")
+            for arm_name, m in arms.items():
+                print(
+                    f"    {arm_name:9s} trades={m['trades']:4d}  "
+                    f"gross={m['avg_gross_bps']:7.2f}  cost={m['avg_cost_bps']:6.2f}  "
+                    f"net={m['avg_net_bps']:7.2f}  t={m['naive_t']:5.2f}  "
+                    f"ci95=[{m['ci95_low']:7.2f}, {m['ci95_high']:7.2f}]"
+                )
+    if len(res["assets"]) > 1:
+        print("\n[pooled across assets]")
+        for mult_key, arms in res["pooled_cost_stress"].items():
+            print(f"  cost={mult_key}")
+            for arm_name, m in arms.items():
+                print(
+                    f"    {arm_name:9s} trades={m['trades']:4d}  "
+                    f"gross={m['avg_gross_bps']:7.2f}  cost={m['avg_cost_bps']:6.2f}  "
+                    f"net={m['avg_net_bps']:7.2f}  t={m['naive_t']:5.2f}  "
+                    f"ci95=[{m['ci95_low']:7.2f}, {m['ci95_high']:7.2f}]"
+                )
     return 0
 
 
@@ -1401,6 +1476,24 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--folds", type=int, default=4)
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_edge)
+    p = sub.add_parser(
+        "research",
+        help="read-only walk-forward, multi-asset, cost-stress, and block-bootstrap pipeline",
+    )
+    _add_state(p)
+    p.add_argument(
+        "--dataset",
+        action="append",
+        default=[],
+        help="repeatable NAME=PATH (or PATH) CSV; defaults to state data_path",
+    )
+    p.add_argument("--horizon", type=int, default=20, help="forward return horizon in bars")
+    p.add_argument("--folds", type=int, default=4)
+    p.add_argument("--cost-multiples", default="1,1.5,2", help="comma-separated cost stress multiples")
+    p.add_argument("--bootstrap-iters", type=int, default=1000)
+    p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_research)
     p = sub.add_parser("backtest", help="backtest current strategy params")
     _add_state(p)
     p.add_argument("--window", default="all", choices=["all", "train", "validation", "test"])

@@ -122,6 +122,7 @@ are advisory until required checks are enabled.
 - `backtest [--window all|train|validation|test] [--json]`
 - `edge-register [--challenger state-challenger] [--name NAME] [--horizon 20] [--multiple 2]` — freeze a paper challenger: copies the champion config (paper broker, gate on, frozen edge model fit on all bars so far), snapshots the bars, and writes `PREREG.json` with the data hash and decision rules. Never overwrites an existing registration.
 - `edge [--horizon 10] [--folds 4] [--json]` — walk-forward test of the cost gate: gate off vs gap-as-edge vs fitted edge model, each fold fit on the past and tested on the next block
+- `research [--dataset NAME=PATH ...] [--horizon 20] [--folds 4] [--cost-multiples 1,1.5,2] [--bootstrap-iters 1000] [--seed 42] [--json]` — read-only parallel research pipeline (walk-forward, multi-asset pooling, cost stress, and horizon-matched block bootstrap). Never writes to `state/` or `state-challenger/`.
 - `paper [--window test]` — legacy historical window simulation: replay `backtest_window()` and append new closed trades to `state/ledger.csv` (idempotent: trades already recorded are skipped). The live loop (`serve`/`run`/`live`) uses the position state machine and continuous account ledger instead.
 - `live [--bootstrap latest|all] [--refresh] [--source S] [--symbol S] [--interval I] [--json]` — advance the persistent live position state machine through newly closed bars once; its fills feed the continuous account ledger
 - `position [--json]` — show persisted live position, entry price, open orders, cash and equity
