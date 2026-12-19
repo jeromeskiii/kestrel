@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import sys
 import time
 from pathlib import Path
 
@@ -16,7 +18,6 @@ from .broker import BrokerError
 from .config import (
     ConfigError,
     LockError,
-    PARAM_GRID,
     init_state,
     load_baseline,
     load_config,
@@ -65,6 +66,7 @@ from .risk import (
 )
 from .security import (
     SecurityError,
+    is_hyperliquid_configured,
     parse_ip_allowlist,
     security_audit,
 )
@@ -73,6 +75,7 @@ from .venue import (
     apply_venue_config,
     validate_market_config,
 )
+from .wallet import WalletError, analyze_wallet
 
 
 def _add_state(p: argparse.ArgumentParser) -> None:
@@ -86,7 +89,7 @@ def _add_data_options(p: argparse.ArgumentParser, *, allow_refresh_flag: bool = 
             action="store_true",
             help="fetch closed bars from the exchange before each cycle",
         )
-    p.add_argument("--source", choices=["binance", "coinbase"], help="live data source override")
+    p.add_argument("--source", choices=["binance", "coinbase", "hyperliquid"], help="live data source override")
     p.add_argument("--symbol", help="live data symbol override")
     p.add_argument("--interval", help="live data interval override")
     p.add_argument(
@@ -176,6 +179,8 @@ def cmd_init(args) -> int:
         ]
 
     source = args.source or ("file" if args.data else "synthetic")
+    if args.source is None and venue_name == "hyperliquid":
+        source = "hyperliquid"
     data_overrides: dict = {}
     if args.symbol:
         data_overrides["symbol"] = args.symbol
@@ -183,7 +188,7 @@ def cmd_init(args) -> int:
         data_overrides["interval"] = args.interval
     if args.max_staleness_bars is not None:
         data_overrides["max_staleness_bars"] = args.max_staleness_bars
-    if args.refresh or source in ("binance", "coinbase"):
+    if args.refresh or source in ("binance", "coinbase", "hyperliquid"):
         data_overrides["refresh_enabled"] = True
 
     capital = (
@@ -200,6 +205,33 @@ def cmd_init(args) -> int:
         data_overrides=data_overrides,
     )
     apply_venue_config(cfg, venue_name)
+    if venue_name == "hyperliquid":
+        hl_symbol = args.symbol
+        if not hl_symbol:
+            raw_sym = str(
+                data_overrides.get("symbol")
+                or (cfg.get("data") or {}).get("symbol")
+                or "BTC"
+            )
+            hl_symbol = (
+                raw_sym[:-4]
+                if raw_sym.upper().endswith("USDT") and len(raw_sym) > 4
+                else raw_sym
+            )
+        hl_symbol = str(hl_symbol).strip()
+        cfg["data"]["symbol"] = hl_symbol
+        cfg["execution"]["symbol"] = hl_symbol
+        cfg["execution"]["quote_currency"] = "USDC"
+        cfg["execution"]["instruments"] = {
+            hl_symbol: {
+                "tick_size": 0.1,
+                "lot_size": 0.00001,
+                "min_notional": 10.0,
+            }
+        }
+        cfg["execution"]["hyperliquid_network"] = (
+            args.hyperliquid_network or "testnet"
+        )
     if args.allow_short:
         cfg["params"]["allow_short"] = True
     if args.tiny:
@@ -298,8 +330,16 @@ def _cmd_live_locked(args) -> int:
         _apply_data_overrides(cfg, args)
     prepared = prepare_data_for_cycle(args.state, cfg)
     bars = prepared["bars"]
-    machine = LivePositionStateMachine(args.state, cfg)
+    broker_kind = str((cfg.get("execution") or {}).get("broker", "paper")).lower()
+    engine = None
+    if broker_kind != "paper":
+        engine = build_engine(args.state, cfg, bars=bars)
+        engine.start()
+        _sync_account_broker(args.state, cfg, engine.adapter, bars=bars)
+    machine = LivePositionStateMachine(args.state, cfg, engine=engine)
     res = machine.advance(bars, bootstrap=args.bootstrap)
+    if broker_kind != "paper":
+        _sync_account_broker(args.state, cfg, engine.adapter, bars=bars)
     state = res["state"]
     out = {
         "processed_bars": res["processed_bars"],
@@ -423,13 +463,19 @@ def cmd_security_check(args) -> int:
     if args.json:
         print(json.dumps(audit, indent=2))
     else:
+        creds = audit.get("credentials", {})
+        creds_present = (
+            creds.get("hyperliquid_present", False)
+            if is_hyperliquid_configured(cfg)
+            else creds.get("present", False)
+        )
         print(
             f"security: ok={audit['ok']} issues={len(audit['issues'])} "
             f"trade_only={audit['security']['trade_only']} "
             f"withdrawal={audit['security']['withdrawal_enabled']} "
             f"key_source={audit['security']['api_key_source']} "
             f"ip_allowlist_entries={audit['security']['ip_allowlist_entries']} "
-            f"credentials_present={audit['credentials'].get('present', False)}"
+            f"credentials_present={creds_present}"
         )
         for issue in audit["issues"]:
             print(f"  - {issue}")
@@ -927,8 +973,11 @@ def _one_cycle_locked(
         f"discrepancies={len(rep['discrepancies'])}"
     )
     _sync_account_broker(state_dir, cfg, engine.adapter, bars=bars)
-    machine = LivePositionStateMachine(state_dir, cfg)
+    broker_kind = str((cfg.get("execution") or {}).get("broker", "paper")).lower()
+    machine = LivePositionStateMachine(state_dir, cfg, engine=engine)
     live_res = machine.advance(bars, now=now, bootstrap="latest")
+    if broker_kind != "paper":
+        _sync_account_broker(state_dir, cfg, engine.adapter, bars=bars)
     live_state = live_res["state"]
     pos = live_state.get("position")
     pos_str = (
@@ -964,7 +1013,7 @@ def cmd_run(args) -> int:
             _alert_lock_if_stuck(args.state)
             print(f"error: {exc}")
             return 1
-        except (DataError, LiveStateError) as exc:
+        except (DataError, LiveStateError, ExecutionError, BrokerError) as exc:
             print(f"error: {exc}")
             return 1
         if args.sleep_seconds and i < args.cycles - 1:
@@ -1001,7 +1050,7 @@ def cmd_serve(args) -> int:
                 f"discrepancies={len(rep['discrepancies'])}",
                 flush=True,
             )
-    except (ConfigError, DataError, LockError) as exc:
+    except (ConfigError, DataError, LockError, ExecutionError, BrokerError) as exc:
         if isinstance(exc, LockError):
             _alert_lock_if_stuck(args.state)
         print(f"error: {exc}", flush=True)
@@ -1023,6 +1072,10 @@ def cmd_serve(args) -> int:
                 print(f"cycle error: {exc}", flush=True)
             except DataError as exc:
                 print(f"cycle error (data): {exc}", flush=True)
+                if args.once:
+                    return 1
+            except (ExecutionError, BrokerError) as exc:
+                print(f"cycle error (execution): {exc}", flush=True)
                 if args.once:
                     return 1
             except LiveStateError as exc:
@@ -1072,6 +1125,36 @@ def cmd_report(args) -> int:
     return 0
 
 
+def cmd_wallet(args) -> int:
+    address = args.address or os.environ.get("KESTREL_HYPERLIQUID_ACCOUNT_ADDRESS")
+    if not address:
+        print("error: wallet address required (positional or KESTREL_HYPERLIQUID_ACCOUNT_ADDRESS)")
+        return 1
+    result = analyze_wallet(
+        address,
+        days=args.days,
+        max_fills=args.max_fills,
+        network=args.network,
+        include_twap=not args.no_twap,
+        refresh=args.refresh,
+        cache_dir=args.cache_dir,
+        out_dir=args.out,
+        timing=not args.no_timing,
+        timing_days=args.timing_days,
+        max_coins=args.max_coins,
+        latency=not args.no_latency,
+        latency_days=args.latency_days,
+        fee_bps=args.fee_bps,
+        log=(None if args.quiet else (lambda msg: print(msg, file=sys.stderr))),
+    )
+    if args.json:
+        print(json.dumps(result["metrics"], indent=2, default=str))
+    else:
+        print(result["report"])
+        print(f"saved: {result['paths']['report']} · {result['paths']['metrics']} · {result['paths']['charts']}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="kestrel",
@@ -1101,7 +1184,7 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["env", "keychain"],
         help="where API keys live (never in config)",
     )
-    p.add_argument("--source", choices=["synthetic", "file", "binance", "coinbase"])
+    p.add_argument("--source", choices=["synthetic", "file", "binance", "coinbase", "hyperliquid"])
     p.add_argument(
         "--venue",
         choices=sorted(VENUE_FEE_SCHEDULES),
@@ -1120,6 +1203,11 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         help="fail closed when the latest closed bar is older than this many bars",
     )
+    p.add_argument(
+        "--hyperliquid-network",
+        choices=["mainnet", "testnet"],
+        help="Hyperliquid network for venue=hyperliquid (default testnet)",
+    )
     p.set_defaults(func=cmd_init)
 
     p = sub.add_parser("fetch", help="fetch closed public klines to CSV")
@@ -1127,7 +1215,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--interval", default="1d")
     p.add_argument("--limit", type=int, default=1000)
     p.add_argument("--out", default="data/fetched.csv")
-    p.add_argument("--source", choices=["auto", "binance", "coinbase"], default="auto")
+    p.add_argument("--source", choices=["auto", "binance", "coinbase", "hyperliquid"], default="auto")
     p.set_defaults(func=cmd_fetch)
 
     p = sub.add_parser("refresh", help="refresh state CSV from live exchange data")
@@ -1287,6 +1375,28 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--number", type=int, default=0)
     p.set_defaults(func=cmd_report)
 
+    p = sub.add_parser(
+        "wallet",
+        help="forensic analysis of a Hyperliquid wallet (skill vs luck, fees, timing, latency)",
+    )
+    p.add_argument("address", nargs="?", help="wallet address (default: KESTREL_HYPERLIQUID_ACCOUNT_ADDRESS)")
+    p.add_argument("--days", type=int, default=90, help="lookback days, 0 = all history (default 90)")
+    p.add_argument("--max-fills", type=int, default=30000, help="cap fills to most recent N, 0 = unlimited")
+    p.add_argument("--network", choices=["mainnet", "testnet"], default="mainnet")
+    p.add_argument("--refresh", action="store_true", help="ignore cached API data")
+    p.add_argument("--cache-dir", default="data/wallet_cache", help="cache directory")
+    p.add_argument("--out", default=None, help="report directory (default reports/<address>)")
+    p.add_argument("--fee-bps", type=float, default=0.0, help="hypothetical extra fee bps for sensitivity")
+    p.add_argument("--no-twap", action="store_true", help="exclude TWAP slice fills")
+    p.add_argument("--no-timing", action="store_true", help="skip entry timing vs prior price move")
+    p.add_argument("--timing-days", type=int, default=30, help="recent days of entries for entry timing")
+    p.add_argument("--max-coins", type=int, default=8, help="max coins for entry timing candles")
+    p.add_argument("--no-latency", action="store_true", help="skip Binance 1s latency alignment")
+    p.add_argument("--latency-days", type=int, default=3, help="recent days of entries for latency alignment")
+    p.add_argument("--quiet", action="store_true", help="suppress progress logs")
+    p.add_argument("--json", action="store_true", help="print machine-readable metrics JSON")
+    p.set_defaults(func=cmd_wallet)
+
     return parser
 
 
@@ -1311,6 +1421,7 @@ def main(argv=None) -> int:
         LiveStateError,
         AccountError,
         RiskError,
+        WalletError,
     ) as exc:
         print(f"error: {exc}")
         return 1

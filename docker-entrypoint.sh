@@ -2,11 +2,12 @@
 set -eu
 
 STATE_DIR="${KESTREL_STATE_DIR:-state}"
-DATA_FILE="${KESTREL_DATA_FILE:-data/btc.csv}"
-SYMBOL="${KESTREL_SYMBOL:-BTCUSDT}"
+DATA_FILE="${KESTREL_DATA_FILE:-data/hl_btc.csv}"
+SYMBOL="${KESTREL_SYMBOL:-BTC}"
 INTERVAL="${KESTREL_INTERVAL:-1d}"
-SOURCE="${KESTREL_SOURCE:-binance}"
-VENUE="${KESTREL_VENUE:-binance_spot}"
+SOURCE="${KESTREL_SOURCE:-hyperliquid}"
+VENUE="${KESTREL_VENUE:-hyperliquid}"
+NETWORK="${KESTREL_HYPERLIQUID_NETWORK:-testnet}"
 
 mkdir -p data
 
@@ -28,6 +29,7 @@ if [ ! -f "$STATE_DIR/config.json" ]; then
       --interval "$INTERVAL" \
       --refresh \
       --venue "$VENUE" \
+      --hyperliquid-network "$NETWORK" \
       --tiny \
       --ip-allowlist "$KESTREL_IP_ALLOWLIST"
   else
@@ -39,6 +41,7 @@ if [ ! -f "$STATE_DIR/config.json" ]; then
       --interval "$INTERVAL" \
       --refresh \
       --venue "$VENUE" \
+      --hyperliquid-network "$NETWORK" \
       --tiny
   fi
 fi

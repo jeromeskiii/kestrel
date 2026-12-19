@@ -5,3 +5,5 @@ state/
 data/*.csv
 !data/.gitkeep
 .DS_Store
+.env
+.commandcode/

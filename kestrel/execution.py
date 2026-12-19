@@ -4,7 +4,6 @@ import hashlib
 import json
 import time
 import uuid
-from pathlib import Path
 from typing import Callable
 
 from .broker import (
@@ -107,33 +106,43 @@ def build_engine(
     validate_market_config(cfg)
     validate_key_safety(cfg)
     if adapter is None:
-        broker_kind = exec_cfg.get("broker", "paper")
-        if broker_kind != "paper":
-            raise ConfigError(
-                f"unsupported execution broker {broker_kind!r}; only 'paper' is built in"
+        broker_kind = str(exec_cfg.get("broker", "paper")).strip().lower()
+        if broker_kind == "hyperliquid":
+            from .hyperliquid import build_hyperliquid_broker
+
+            instruments = build_instruments(cfg)
+            adapter = build_hyperliquid_broker(
+                cfg,
+                instruments=instruments,
+                state_path=state_paths(state_dir)["hyperliquid"],
             )
-        instruments = build_instruments(cfg)
-        quote = str(exec_cfg.get("quote_currency", "USDT")).upper()
-        balances = exec_cfg.get("paper_initial_balances") or {
-            quote: float(cfg.get("initial_capital", 10000.0))
-        }
-        costs = cfg.get("costs", {}) or {}
-        adapter = PaperBroker(
-            instruments,
-            initial_balances={str(k).upper(): float(v) for k, v in balances.items()},
-            state_path=state_paths(state_dir)["broker"],
-            quote_currency=quote,
-            partial_fill_ratio=float(exec_cfg.get("paper_partial_fill_ratio", 1.0)),
-            fee_bps=float(exec_cfg.get("fee_bps", costs.get("fee_bps", 0.0))),
-            slippage_bps=float(
-                exec_cfg.get("slippage_bps", costs.get("slippage_bps", 0.0))
-            ),
-            market_type=market_type(cfg),
-        )
-        if bars:
-            symbol = str(exec_cfg.get("symbol") or next(iter(instruments)))
-            if symbol in instruments:
-                adapter.set_market_price(symbol, float(bars[-1].close))
+        elif broker_kind != "paper":
+            raise ConfigError(
+                f"unsupported execution broker {broker_kind!r}; use 'paper' or 'hyperliquid'"
+            )
+        else:
+            instruments = build_instruments(cfg)
+            quote = str(exec_cfg.get("quote_currency", "USDT")).upper()
+            balances = exec_cfg.get("paper_initial_balances") or {
+                quote: float(cfg.get("initial_capital", 10000.0))
+            }
+            costs = cfg.get("costs", {}) or {}
+            adapter = PaperBroker(
+                instruments,
+                initial_balances={str(k).upper(): float(v) for k, v in balances.items()},
+                state_path=state_paths(state_dir)["broker"],
+                quote_currency=quote,
+                partial_fill_ratio=float(exec_cfg.get("paper_partial_fill_ratio", 1.0)),
+                fee_bps=float(exec_cfg.get("fee_bps", costs.get("fee_bps", 0.0))),
+                slippage_bps=float(
+                    exec_cfg.get("slippage_bps", costs.get("slippage_bps", 0.0))
+                ),
+                market_type=market_type(cfg),
+            )
+            if bars:
+                symbol = str(exec_cfg.get("symbol") or next(iter(instruments)))
+                if symbol in instruments:
+                    adapter.set_market_price(symbol, float(bars[-1].close))
     engine_config = dict(exec_cfg)
     engine_config["risk"] = dict(cfg.get("risk") or {})
     engine_config["goals"] = dict(cfg.get("goals") or {})
@@ -788,7 +797,8 @@ class ExecutionEngine:
                 intent_key, symbol, side, entry_order, None, None
             )
 
-        entry_order = self._wait_for_terminal(entry_cid)
+        if not entry_order.is_terminal:
+            entry_order = self._wait_for_terminal(entry_cid)
         if entry_order.is_open:
             try:
                 entry_order = self.cancel_order(entry_cid)
@@ -964,8 +974,44 @@ class ExecutionEngine:
             or bool(local_positions)
             or self.state.get("last_reconcile") is not None
         )
+        mark_to_market = bool(getattr(self.adapter, "balances_mark_to_market", False))
         discrepancies: list[dict] = []
 
+        local_orders = self.state.setdefault("orders", {})
+        adopted: list[str] = []
+        updated: list[str] = []
+
+        # Inspect known open local orders that are no longer open at the broker
+        # first so mark-to-market venues can distinguish expected protective
+        # fills (SL/TP triggering intraday) from unexplained position drift.
+        closed_local_checks: list[tuple[str, Order, Order | None]] = []
+        expected_protective_deltas: dict[str, float] = {}
+        protective_filled_symbols: set[str] = set()
+        for cid, data in list(local_orders.items()):
+            local_order = Order.from_dict(data)
+            if not local_order.is_open or cid in open_by_cid:
+                continue
+            broker_order = self._lookup_order_optional(cid)
+            closed_local_checks.append((cid, local_order, broker_order))
+            if mark_to_market and broker_order is not None:
+                is_protective = (
+                    local_order.purpose in ("stop_loss", "take_profit")
+                    or local_order.order_type in ("stop_loss", "take_profit")
+                )
+                if is_protective and broker_order.status == "filled":
+                    delta_qty = max(
+                        0.0,
+                        float(broker_order.filled_qty) - float(local_order.filled_qty),
+                    )
+                    if delta_qty > 1e-9:
+                        signed = delta_qty if local_order.side == "buy" else -delta_qty
+                        expected_protective_deltas[local_order.symbol] = (
+                            expected_protective_deltas.get(local_order.symbol, 0.0)
+                            + signed
+                        )
+                        protective_filled_symbols.add(local_order.symbol)
+
+        unexplained_position_symbols: set[str] = set()
         if had_snapshot:
             for symbol in sorted(set(local_positions) | set(broker_positions)):
                 local = local_positions.get(symbol) or {}
@@ -974,9 +1020,15 @@ class ExecutionEngine:
                 broker_pos = broker_positions.get(symbol)
                 broker_qty = float(broker_pos.quantity) if broker_pos else 0.0
                 broker_avg = float(broker_pos.avg_price) if broker_pos else 0.0
-                if abs(local_qty - broker_qty) > 1e-9 or (
+                expected_qty = (
+                    local_qty + expected_protective_deltas.get(symbol, 0.0)
+                    if mark_to_market
+                    else local_qty
+                )
+                if abs(expected_qty - broker_qty) > 1e-9 or (
                     abs(broker_qty) > 1e-9 and abs(local_avg - broker_avg) > 1e-6
                 ):
+                    unexplained_position_symbols.add(symbol)
                     discrepancies.append(
                         {
                             "type": "position_mismatch",
@@ -987,26 +1039,24 @@ class ExecutionEngine:
                             "broker_avg_price": broker_avg,
                         }
                     )
-            for asset in sorted(set(local_balances) | set(balances)):
-                local_bal = local_balances.get(asset) or {}
-                broker_bal = balances.get(asset) or {}
-                for field in ("free", "locked", "total"):
-                    lv = float(local_bal.get(field, 0.0))
-                    bv = float(broker_bal.get(field, 0.0))
-                    if abs(lv - bv) > 1e-6:
-                        discrepancies.append(
-                            {
-                                "type": "balance_mismatch",
-                                "asset": asset,
-                                "field": field,
-                                "local": lv,
-                                "broker": bv,
-                            }
-                        )
+            if not mark_to_market:
+                for asset in sorted(set(local_balances) | set(balances)):
+                    local_bal = local_balances.get(asset) or {}
+                    broker_bal = balances.get(asset) or {}
+                    for field in ("free", "locked", "total"):
+                        lv = float(local_bal.get(field, 0.0))
+                        bv = float(broker_bal.get(field, 0.0))
+                        if abs(lv - bv) > 1e-6:
+                            discrepancies.append(
+                                {
+                                    "type": "balance_mismatch",
+                                    "asset": asset,
+                                    "field": field,
+                                    "local": lv,
+                                    "broker": bv,
+                                }
+                            )
 
-        local_orders = self.state.setdefault("orders", {})
-        adopted: list[str] = []
-        updated: list[str] = []
         try:
             broker_fills = list(self.adapter.get_fills() or [])
         except Exception:  # noqa: BLE001
@@ -1020,6 +1070,7 @@ class ExecutionEngine:
             )
             if (
                 cid
+                and not str(cid).startswith("hl-")
                 and cid not in open_by_cid
                 and cid not in local_orders
                 and cid not in recovered_cids
@@ -1068,11 +1119,7 @@ class ExecutionEngine:
                         }
                     )
 
-        for cid, data in list(local_orders.items()):
-            local_order = Order.from_dict(data)
-            if not local_order.is_open or cid in open_by_cid:
-                continue
-            broker_order = self._lookup_order_optional(cid)
+        for cid, local_order, broker_order in closed_local_checks:
             if broker_order is None:
                 discrepancies.append(
                     {"type": "missing_order", "client_order_id": cid}
@@ -1084,16 +1131,36 @@ class ExecutionEngine:
             ):
                 local_orders[cid] = broker_order.to_dict()
                 updated.append(cid)
-                discrepancies.append(
-                    {
-                        "type": "order_state_updated",
-                        "client_order_id": cid,
-                        "local_status": local_order.status,
-                        "broker_status": broker_order.status,
-                        "local_filled_qty": local_order.filled_qty,
-                        "broker_filled_qty": broker_order.filled_qty,
-                    }
+                is_protective = (
+                    local_order.purpose in ("stop_loss", "take_profit")
+                    or local_order.order_type in ("stop_loss", "take_profit")
                 )
+                sym = local_order.symbol
+                broker_flat = sym not in broker_positions
+                expected_mtm_transition = (
+                    mark_to_market
+                    and is_protective
+                    and sym not in unexplained_position_symbols
+                    and (
+                        broker_order.status == "filled"
+                        or (
+                            broker_order.status == "canceled"
+                            and sym in protective_filled_symbols
+                            and broker_flat
+                        )
+                    )
+                )
+                if not expected_mtm_transition:
+                    discrepancies.append(
+                        {
+                            "type": "order_state_updated",
+                            "client_order_id": cid,
+                            "local_status": local_order.status,
+                            "broker_status": broker_order.status,
+                            "local_filled_qty": local_order.filled_qty,
+                            "broker_filled_qty": broker_order.filled_qty,
+                        }
+                    )
             else:
                 local_orders[cid] = broker_order.to_dict()
 

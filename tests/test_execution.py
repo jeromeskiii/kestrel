@@ -28,7 +28,6 @@ from kestrel.data import generate_synthetic, save_bars_csv  # noqa: E402
 from kestrel.execution import (  # noqa: E402
     ExecutionEngine,
     ExecutionError,
-    build_engine,
     load_execution_state,
     make_client_order_id,
 )

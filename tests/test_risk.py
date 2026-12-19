@@ -6,13 +6,12 @@ import sys
 import tempfile
 import unittest
 from contextlib import redirect_stdout
-from datetime import datetime, timedelta
+from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from kestrel.account import (  # noqa: E402
-    account_summary,
     load_account,
     mark_account,
     record_fills,
@@ -25,12 +24,11 @@ from kestrel.config import (  # noqa: E402
     save_config,
     state_paths,
 )
-from kestrel.data import Bar, generate_synthetic, load_csv, save_bars_csv  # noqa: E402
+from kestrel.data import Bar, generate_synthetic, save_bars_csv  # noqa: E402
 from kestrel.execution import ExecutionEngine, build_engine  # noqa: E402
 from kestrel.live_state import LivePositionStateMachine  # noqa: E402
 from kestrel.review import run_review  # noqa: E402
 from kestrel.risk import (  # noqa: E402
-    RiskError,
     RiskHaltError,
     RiskLimitError,
     check_order_allowed,

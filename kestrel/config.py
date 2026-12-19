@@ -102,6 +102,10 @@ DEFAULT_EXECUTION = {
     "order_timeout_seconds": 1.0,
     "poll_interval_seconds": 0.05,
     "paper_partial_fill_ratio": 1.0,
+    "hyperliquid_network": "mainnet",
+    "hyperliquid_slippage": 0.01,
+    "hyperliquid_account_env": "KESTREL_HYPERLIQUID_ACCOUNT_ADDRESS",
+    "hyperliquid_private_key_env": "KESTREL_HYPERLIQUID_API_PRIVATE_KEY",
 }
 MODES = ("read_only", "write")
 LOCK_TTL_SECONDS = 2 * 60 * 60
@@ -133,6 +137,7 @@ def state_paths(state_dir) -> dict[str, Path]:
         "reviews": s / "reviews",
         "execution": s / "execution.json",
         "broker": s / "broker.json",
+        "hyperliquid": s / "hyperliquid.json",
         "live_state": s / "live_state.json",
         "risk": s / "risk.json",
         "halt": s / "HALT",
@@ -201,6 +206,7 @@ def init_state(
             "memory",
             "execution",
             "broker",
+            "hyperliquid",
             "live_state",
             "risk",
             "halt",

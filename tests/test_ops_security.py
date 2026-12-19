@@ -25,7 +25,6 @@ from kestrel.data import generate_synthetic, save_bars_csv  # noqa: E402
 from kestrel.live_data import prepare_data_for_cycle  # noqa: E402
 from kestrel.monitor import (  # noqa: E402
     check_lock_stuck,
-    check_stale_data,
     emit_alert,
     load_alerts,
     run_monitor,

@@ -5,7 +5,6 @@ import os
 import time
 import urllib.request
 from datetime import timezone
-from pathlib import Path
 
 from .config import state_paths, utc_now
 from .data import (

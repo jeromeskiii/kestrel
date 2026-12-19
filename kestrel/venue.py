@@ -50,6 +50,14 @@ VENUE_FEE_SCHEDULES = {
         "slippage_bps": 5.0,
         "funding_bps_per_day": 3.0,
     },
+    "hyperliquid": {
+        "market_type": "futures",
+        "maker_bps": 1.5,
+        "taker_bps": 4.5,
+        "fee_bps": 4.5,
+        "slippage_bps": 5.0,
+        "funding_bps_per_day": 3.0,
+    },
     "retail_futures": {
         "market_type": "futures",
         "maker_bps": 5.0,
@@ -97,6 +105,10 @@ def apply_venue_config(cfg: dict, venue: str) -> dict:
     exec_cfg["funding_bps_per_day"] = float(schedule["funding_bps_per_day"])
     exec_cfg["fee_bps"] = float(schedule["fee_bps"])
     exec_cfg["slippage_bps"] = float(schedule["slippage_bps"])
+    if str(venue) == "hyperliquid":
+        exec_cfg["broker"] = "hyperliquid"
+        if not exec_cfg.get("quote_currency") or exec_cfg.get("quote_currency") == "USDT":
+            exec_cfg["quote_currency"] = "USDC"
     costs = cfg.setdefault("costs", {})
     costs["fee_bps"] = float(schedule["fee_bps"])
     costs["slippage_bps"] = float(schedule["slippage_bps"])
