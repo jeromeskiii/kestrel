@@ -6,7 +6,7 @@ import json
 import math
 from datetime import timedelta
 
-from .config import state_paths, utc_now
+from .config import save_config, state_paths, utc_now
 from .data import _parse_ts as parse_timestamp, utc_now_dt
 
 FILL_FIELDS = [
@@ -274,6 +274,34 @@ def _build_account_dict(
     }
 
 
+def _adopt_broker_snapshot(account: dict, snapshot: dict) -> dict:
+    """Perp collateral is already marked to market; do not add position notional."""
+    balance = snapshot["balance"]
+    account["broker_snapshot"] = snapshot
+    account["cash"] = round(float(balance["free"]), 8)
+    account["equity"] = round(float(balance["total"]), 8)
+    account["net_pnl"] = round(account["equity"] - account["initial_capital"], 8)
+    positions = {}
+    unrealized = 0.0
+    for symbol, pos in snapshot["positions"].items():
+        qty = float(pos["quantity"])
+        avg = float(pos["avg_price"])
+        mark = float(account["mark_prices"].get(symbol, avg))
+        pnl = (mark - avg) * qty
+        unrealized += pnl
+        positions[symbol] = {
+            "symbol": symbol,
+            "quantity": qty,
+            "avg_price": round(avg, 8),
+            "mark_price": round(mark, 8),
+            "unrealized_pnl": round(pnl, 8),
+            "market_value": round(mark * qty, 8),
+        }
+    account["positions"] = positions
+    account["unrealized_pnl"] = round(unrealized, 8)
+    return account
+
+
 def _state_from_fills_and_funding(
     fills: list[dict],
     initial: float,
@@ -326,6 +354,8 @@ def _rebuild_account_file(
     )
     account["created_at"] = existing.get("created_at") or account["created_at"]
     account["equity_curve"] = list(existing.get("equity_curve") or [])
+    if existing.get("broker_snapshot"):
+        _adopt_broker_snapshot(account, existing["broker_snapshot"])
     _save_account(state_dir, account)
     return account
 
@@ -439,6 +469,9 @@ def mark_account(
 
     cleaned.sort(key=curve_key)
     account["equity_curve"] = cleaned
+    if existing.get("broker_snapshot"):
+        _adopt_broker_snapshot(account, existing["broker_snapshot"])
+        point.update(equity=account["equity"], cash=account["cash"])
     _save_account(state_dir, account)
     return account
 
@@ -572,6 +605,8 @@ def record_account_events(
 
     curve.sort(key=curve_key)
     account["equity_curve"] = curve
+    if existing_account.get("broker_snapshot"):
+        _adopt_broker_snapshot(account, existing_account["broker_snapshot"])
     _save_account(state_dir, account)
     return account
 
@@ -584,7 +619,27 @@ def sync_account_from_broker(
     ts=None,
     marks: dict[str, float] | None = None,
 ) -> dict:
-    """Ingest fills from a BrokerAdapter and mark the continuous account."""
+    """Ingest fills and, for mark-to-market perps, adopt broker equity."""
+    mtm = bool(getattr(adapter, "balances_mark_to_market", False))
+    snapshot = None
+    if mtm:
+        quote = str(
+            (cfg.get("execution") or {}).get("quote_currency", "USDC")
+        ).upper()
+        balance = (adapter.get_balances() or {}).get(quote)
+        if not isinstance(balance, dict):
+            raise AccountError(f"missing broker {quote} balance")
+        try:
+            free = float(balance["free"])
+            total = float(balance["total"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise AccountError("invalid broker balance") from exc
+        if (
+            not all(math.isfinite(v) and v >= 0 for v in (free, total))
+            or free > total + 1e-8
+        ):
+            raise AccountError("invalid broker balance")
+        snapshot = {"balance": {"free": free, "total": total}, "positions": {}}
     initial = float(cfg.get("initial_capital", DEFAULT_INITIAL_CAPITAL))
     fills = []
     get_fills = getattr(adapter, "get_fills", None)
@@ -592,14 +647,43 @@ def sync_account_from_broker(
         try:
             fills = list(get_fills() or [])
         except Exception:  # noqa: BLE001
+            if mtm:
+                raise
             fills = []
-    record_fills(state_dir, fills, source="broker", initial_capital=initial)
-    merged_marks = dict(marks or {})
+    cutoff_raw = (
+        (cfg.get("execution") or {}).get("account_fills_since") if mtm else None
+    )
+    if cutoff_raw:
+        try:
+            cutoff = parse_timestamp(str(cutoff_raw))
+            fills = [
+                f for f in fills
+                if parse_timestamp(str(
+                    f.get("ts") if isinstance(f, dict) else f.ts
+                )) >= cutoff
+            ]
+        except (TypeError, ValueError, AttributeError) as exc:
+            raise AccountError("invalid broker fill baseline timestamp") from exc
     try:
         positions = adapter.get_positions() or {}
     except Exception:  # noqa: BLE001
+        if mtm:
+            raise
         positions = {}
-    for symbol in positions:
+    # Only after broker reads and timestamp validation succeed do we initialize
+    # a new MTM baseline. Existing account epochs retain their baseline.
+    if mtm and load_account(state_dir) is None:
+        initial = float(snapshot["balance"]["total"])
+        cfg["initial_capital"] = initial
+        save_config(state_dir, cfg)
+    record_fills(state_dir, fills, source="broker", initial_capital=initial)
+    merged_marks = dict(marks or {})
+    for symbol, pos in positions.items():
+        if snapshot is not None:
+            snapshot["positions"][str(symbol).upper()] = {
+                "quantity": float(pos.quantity),
+                "avg_price": float(pos.avg_price),
+            }
         try:
             px = adapter.get_market_price(symbol)
         except Exception:  # noqa: BLE001
@@ -616,11 +700,21 @@ def sync_account_from_broker(
             px = None
         if px is not None:
             merged_marks[symbol] = float(px)
+    mark_ts = ts if ts is not None else utc_now()
     if merged_marks:
-        return mark_account(
-            state_dir, merged_marks, ts=ts, initial_capital=initial
+        account = mark_account(
+            state_dir, merged_marks, ts=mark_ts, initial_capital=initial
         )
-    return existing or compute_account_from_fills([], initial, {})
+    else:
+        account = existing or compute_account_from_fills([], initial, {})
+    if snapshot is not None:
+        _adopt_broker_snapshot(account, snapshot)
+        if merged_marks:
+            for point in account["equity_curve"]:
+                if str(point.get("ts")) == str(mark_ts):
+                    point.update(equity=account["equity"], cash=account["cash"])
+        _save_account(state_dir, account)
+    return account
 
 
 def account_summary(state_dir, initial_capital: float | None = None) -> dict:

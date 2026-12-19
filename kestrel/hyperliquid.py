@@ -417,66 +417,27 @@ class HyperliquidBroker(BrokerAdapter):
         return px if px > 0 else None
 
     def get_balances(self) -> dict[str, dict[str, float]]:
-        # Unified accounts keep USDC collateral in the spot balance and
-        # borrow it against perp positions, so clearinghouseState alone
-        # under-reports equity (or shows 0 when flat).
-        try:
-            web = self._post_info(
-                {"type": "webData3", "user": self.account_address}
-            )
-        except Exception:  # noqa: BLE001
-            web = None
-        abstraction = ""
-        if isinstance(web, dict):
-            abstraction = str(
-                ((web.get("userState") or {}).get("abstraction")) or ""
-            )
-        if abstraction == "unifiedAccount":
-            spot = self._post_info(
-                {"type": "spotClearinghouseState", "user": self.account_address}
-            )
-            if isinstance(spot, dict):
-                available_by_token = {}
-                for entry in spot.get("tokenToAvailableAfterMaintenance") or []:
-                    if isinstance(entry, (list, tuple)) and len(entry) == 2:
-                        try:
-                            available_by_token[int(entry[0])] = _d(entry[1])
-                        except (TypeError, ValueError):
-                            pass
-                for bal in spot.get("balances") or []:
-                    if not isinstance(bal, dict):
-                        continue
-                    if str(bal.get("coin") or "").upper() not in ("USDC", "USDT"):
-                        continue
-                    total = _d(bal.get("total"))
-                    hold = _d(bal.get("hold"))
-                    token = bal.get("token", 0)
-                    try:
-                        token = int(token)
-                    except (TypeError, ValueError):
-                        token = 0
-                    free = available_by_token.get(token, max(0.0, total - hold))
-                    free = max(0.0, min(free, total)) if total > 0 else max(0.0, free)
-                    locked = max(0.0, total - free)
-                    return {
-                        "USDC": {
-                            "free": round(free, 8),
-                            "locked": round(locked, 8),
-                            "total": round(total, 8),
-                        }
-                    }
+        # Size perp trades against perp accountValue, not the unified wallet's
+        # spot USDC (which may be much larger than the perp allocation).
         data = self._post_info(
             {"type": "clearinghouseState", "user": self.account_address}
         )
-        if not isinstance(data, dict):
-            data = {}
-        summary = data.get("marginSummary") or {}
-        total = _d(summary.get("accountValue"))
-        used = _d(summary.get("totalMarginUsed"))
-        withdrawable = data.get("withdrawable")
-        free = _d(withdrawable) if withdrawable is not None else max(0.0, total - used)
-        free = max(0.0, min(free, total)) if total > 0 else max(0.0, free)
-        locked = max(0.0, total - free)
+        summary = data.get("marginSummary") if isinstance(data, dict) else None
+        if not isinstance(summary, dict) or not {
+            "accountValue", "totalMarginUsed"
+        }.issubset(summary):
+            raise TransientBrokerError("missing perp margin summary in clearinghouseState")
+        try:
+            total = float(summary["accountValue"])
+            used = float(summary["totalMarginUsed"])
+        except (ValueError, TypeError) as exc:
+            raise TransientBrokerError("invalid perp account balance") from exc
+        if not math.isfinite(total) or not math.isfinite(used) or total < 0 or used < 0:
+            raise TransientBrokerError("invalid perp account balance")
+        # withdrawable may be zero for unified accounts even when accountValue
+        # is positive; remaining perp margin is the conservative sizing budget.
+        free = max(0.0, total - used)
+        locked = total - free
         return {
             "USDC": {
                 "free": round(free, 8),

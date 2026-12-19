@@ -505,7 +505,12 @@ account built from broker fills:
   marks, realized P&L on reducing fills, fees, unrealized P&L, equity
   (`cash + sum(quantity * mark)`), closed-fill trade results and an equity
   curve. There is one account, so overlapping/unrealized P&L is never
-  double-counted.
+  double-counted. For mark-to-market perp brokers, `cash` is available perp
+  margin and `equity` is the broker's perp account value; position notional is
+  **not** added to collateral. First sync of a new account adopts that value as
+  `initial_capital` in both config and account. An explicit testnet reset can
+  set `execution.account_fills_since` (UTC timestamp) to exclude pre-baseline
+  broker fills; keep the old journal archived before starting a new epoch.
 - **Metrics:** `account_summary(...)` derives net P&L (`equity - initial
   capital`), total return, 30d return, Sharpe (from equity-curve returns),
   max drawdown, win rate/profit factor and fees.
@@ -595,7 +600,10 @@ python -m kestrel order buy --qty 0.5 --stop-loss 95 --take-profit 110 --intent-
   the stop-loss and take-profit orders to the actual filled quantity. If a
   protective order is rejected, the resting sibling is canceled and the result
   reports `protection_status: failed` (and the CLI exits non-zero).
-- **Reconciliation:** `ExecutionEngine.reconcile()` compares broker balances,
+- **Reconciliation:** Hyperliquid balances use perp
+  `clearinghouseState.marginSummary.accountValue`, not unified spot USDC
+  (which can be much larger than the perp allocation); missing/invalid perp
+  balances fail closed. `ExecutionEngine.reconcile()` compares broker balances,
   positions, and open orders against `state/execution.json`, updates local
   state to broker truth, adopts unknown open orders, syncs terminal order
   states, and flags unprotected positions (missing/undersized stop-loss). It

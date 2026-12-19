@@ -404,7 +404,18 @@ class HyperliquidBrokerTests(unittest.TestCase):
             self.assertEqual(orders[0].quantity, 0.25)
             self.assertEqual(broker.get_market_price("BTC"), 45000.0)
 
-    def test_reads_unified_account_collateral_from_spot_balance(self):
+    def test_perp_balance_fails_closed_when_account_value_missing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            info = FakeInfo()
+            info.payloads["clearinghouseState"]["marginSummary"] = {}
+            broker = make_broker(tmp, info=info)
+            with self.assertRaises(TransientBrokerError):
+                broker.get_balances()
+            info.payloads["clearinghouseState"]["marginSummary"] = {"accountValue": "2.37"}
+            with self.assertRaises(TransientBrokerError):
+                broker.get_balances()
+
+    def test_unified_account_uses_perp_account_value_not_spot_collateral(self):
         with tempfile.TemporaryDirectory() as tmp:
             info = FakeInfo()
             info.payloads["clearinghouseState"] = {
@@ -423,9 +434,9 @@ class HyperliquidBrokerTests(unittest.TestCase):
             }
             broker = make_broker(tmp, info=info)
             balances = broker.get_balances()
-            self.assertEqual(balances["USDC"]["total"], 1002.52)
-            self.assertEqual(balances["USDC"]["free"], 1002.35)
-            self.assertEqual(balances["USDC"]["locked"], 0.17)
+            self.assertEqual(balances["USDC"]["total"], 1.34)
+            self.assertEqual(balances["USDC"]["free"], 0.67)
+            self.assertEqual(balances["USDC"]["locked"], 0.67)
 
     def test_filters_unmanaged_symbols_from_positions_orders_and_fills(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -902,6 +913,18 @@ class HyperliquidBrokerTests(unittest.TestCase):
 
 
 class HyperliquidLiveLoopTests(unittest.TestCase):
+    def test_tiny_perp_equity_does_not_force_min_notional_trade(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir, cfg, paper, engine = broker_setup(tmp, capital=2.37)
+            machine = LivePositionStateMachine(state_dir, cfg, engine=engine)
+            res = machine.advance(
+                [bar(0, 100.0), bar(1, 100.0), bar(2, 101.0)],
+                now=datetime(2026, 1, 10, 12, 0), bootstrap="all",
+            )
+            self.assertIn("skip_min_notional", res["actions"])
+            self.assertEqual(paper.get_positions(), {})
+            self.assertEqual(paper.get_open_orders(), [])
+
     def test_live_broker_mode_places_bracket_and_handles_stop(self):
         with tempfile.TemporaryDirectory() as tmp:
             state_dir, cfg, paper, engine = broker_setup(tmp)

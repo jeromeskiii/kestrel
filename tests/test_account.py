@@ -275,6 +275,84 @@ class BrokerFillSyncTests(unittest.TestCase):
             )
 
 
+class BrokerEquitySyncTests(unittest.TestCase):
+    def test_mark_to_market_sync_adopts_perp_equity_and_initial_baseline(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir, cfg = setup_state(tmp, capital=1002.0)
+            cfg["execution"]["quote_currency"] = "USDC"
+            broker = PaperBroker(
+                {"BTC": InstrumentSpec("BTC", 0.1, 0.00001, 10.0)},
+                initial_balances={"USDC": 2.37},
+                quote_currency="USDC",
+                market_type="futures",
+            )
+            broker.balances_mark_to_market = True
+            broker.set_market_price("BTC", 45000.0)
+            broker._state["positions"]["BTC"] = {"quantity": -0.00056, "avg_price": 44602.0}
+            account = sync_account_from_broker(state_dir, cfg, broker)
+            self.assertEqual(account["initial_capital"], 2.37)
+            self.assertEqual(load_config(state_dir)["initial_capital"], 2.37)
+            self.assertEqual(account["equity"], 2.37)
+            self.assertEqual(account["cash"], 2.37)
+            self.assertEqual(account["positions"]["BTC"]["quantity"], -0.00056)
+            self.assertEqual(account_summary(state_dir)["equity"], 2.37)
+            # Later marks and balances must not rebuild the fictitious spot cash.
+            broker._state["balances"]["USDC"]["free"] = 2.40
+            account = sync_account_from_broker(state_dir, cfg, broker)
+            self.assertEqual(account["equity"], 2.40)
+            self.assertEqual(account["initial_capital"], 2.37)
+            self.assertEqual(mark_account(state_dir, {"BTC": 45000.0})["equity"], 2.40)
+
+    def test_existing_epoch_uses_broker_equity_without_rebasing_history(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir, cfg = setup_state(tmp, capital=100.0)
+            cfg["execution"]["quote_currency"] = "USDC"
+            mark_account(state_dir, {}, initial_capital=100.0)
+            broker = PaperBroker(
+                {"BTC": InstrumentSpec("BTC", 0.1, 0.00001, 10.0)},
+                initial_balances={"USDC": 2.37}, quote_currency="USDC", market_type="futures",
+            )
+            broker.balances_mark_to_market = True
+            account = sync_account_from_broker(state_dir, cfg, broker)
+            self.assertEqual(account["initial_capital"], 100.0)
+            self.assertEqual(account["equity"], 2.37)
+            self.assertEqual(load_config(state_dir)["initial_capital"], 100.0)
+
+    def test_mtm_missing_balance_fails_before_creating_account(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir, cfg = setup_state(tmp, capital=1002.0)
+            cfg["execution"]["quote_currency"] = "USDC"
+            broker = PaperBroker(
+                {"BTC": InstrumentSpec("BTC", 0.1, 0.00001, 10.0)},
+                initial_balances={"USDT": 1002.0},
+            )
+            broker.balances_mark_to_market = True
+            from kestrel.account import AccountError
+            with self.assertRaises(AccountError):
+                sync_account_from_broker(state_dir, cfg, broker)
+            self.assertIsNone(load_account(state_dir))
+            self.assertEqual(load_config(state_dir)["initial_capital"], 1002.0)
+
+    def test_first_sync_can_ignore_pre_baseline_fills(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir, cfg = setup_state(tmp, capital=1002.0)
+            cfg["execution"].update({"quote_currency": "USDC", "account_fills_since": "2026-01-02T00:00:00Z"})
+            broker = PaperBroker(
+                {"BTC": InstrumentSpec("BTC", 0.1, 0.00001, 10.0)},
+                initial_balances={"USDC": 2.37}, quote_currency="USDC", market_type="futures",
+            )
+            broker.balances_mark_to_market = True
+            from unittest import mock
+            broker.get_fills = mock.Mock(return_value=[
+                fill("old", "2026-01-01T00:00:00Z", "sell", 0.00056, 44602, symbol="BTC"),
+                fill("new", "2026-01-03T00:00:00Z", "buy", 0.00056, 45000, symbol="BTC"),
+            ])
+            account = sync_account_from_broker(state_dir, cfg, broker)
+            self.assertEqual(account["fills"], 1)
+            self.assertEqual([f["fill_id"] for f in load_fills(state_dir)], ["new"])
+            self.assertEqual(sync_account_from_broker(state_dir, cfg, broker)["fills"], 1)
+
+
 class LiveAccountIntegrationTests(unittest.TestCase):
     def test_live_state_fills_feed_continuous_account(self):
         with tempfile.TemporaryDirectory() as tmp:
