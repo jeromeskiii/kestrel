@@ -13,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from kestrel.broker import InstrumentSpec  # noqa: E402
 from kestrel.config import init_state, load_config, save_config, state_paths  # noqa: E402
-from kestrel.data import Bar, generate_synthetic, load_csv, save_bars_csv  # noqa: E402
+from kestrel.data import Bar, generate_synthetic, save_bars_csv  # noqa: E402
 from kestrel.execution import make_client_order_id  # noqa: E402
 from kestrel.ledger import load_ledger  # noqa: E402
 from kestrel.live_state import (  # noqa: E402

@@ -16,7 +16,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from kestrel.config import (  # noqa: E402
     init_state,
     load_config,
-    save_baseline,
     state_paths,
 )
 from kestrel.data import (  # noqa: E402
@@ -42,7 +41,6 @@ from kestrel.live_data import (  # noqa: E402
     prepare_data_for_cycle,
     refresh_market_data,
 )
-from kestrel.review import compute_baseline  # noqa: E402
 
 
 def daily_bars(start: datetime, closes: list[float]) -> list[Bar]:

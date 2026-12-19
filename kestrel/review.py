@@ -13,7 +13,6 @@ from .config import (
     load_baseline,
     load_config,
     save_baseline,
-    save_config,
     state_lock,
     state_paths,
     utc_now,

@@ -527,7 +527,6 @@ def fetch_candles(
     cache_root: Path,
     log=None,
 ) -> list[tuple[int, float]]:
-    ms = CANDLE_INTERVAL_MS.get(interval, 900_000)
     start_day = int(start_ms // 86_400_000)
     end_day = int(end_ms // 86_400_000)
     cache = cache_root / "candles" / f"{_safe_name(coin)}_{interval}_{start_day}_{end_day}.json.gz"

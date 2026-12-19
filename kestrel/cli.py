@@ -18,7 +18,6 @@ from .broker import BrokerError
 from .config import (
     ConfigError,
     LockError,
-    PARAM_GRID,
     init_state,
     load_baseline,
     load_config,

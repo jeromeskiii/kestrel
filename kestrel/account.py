@@ -5,7 +5,6 @@ import hashlib
 import json
 import math
 from datetime import timedelta
-from pathlib import Path
 
 from .config import state_paths, utc_now
 from .data import _parse_ts as parse_timestamp, utc_now_dt

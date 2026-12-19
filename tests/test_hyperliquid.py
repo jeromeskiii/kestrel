@@ -14,11 +14,9 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from kestrel.broker import (  # noqa: E402
-    Fill,
     InstrumentSpec,
     OrderRequest,
     PaperBroker,
-    Position,
     TransientBrokerError,
     OrderRejectedError,
 )

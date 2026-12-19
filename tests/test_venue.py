@@ -25,7 +25,7 @@ from kestrel.config import (  # noqa: E402
     state_paths,
 )
 from kestrel.data import Bar, generate_synthetic, save_bars_csv  # noqa: E402
-from kestrel.execution import ExecutionEngine, build_engine  # noqa: E402
+from kestrel.execution import build_engine  # noqa: E402
 from kestrel.live_state import LivePositionStateMachine  # noqa: E402
 from kestrel.review import backtest_window, build_candidates, run_review  # noqa: E402
 from kestrel.venue import (  # noqa: E402

@@ -12,7 +12,6 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from kestrel.account import load_account  # noqa: E402
 from kestrel.broker import (  # noqa: E402
     BrokerAdapter,
     InstrumentSpec,
@@ -25,7 +24,6 @@ from kestrel.config import (  # noqa: E402
     load_baseline,
     load_config,
     save_baseline,
-    save_config,
     set_mode,
     state_lock,
     state_paths,
