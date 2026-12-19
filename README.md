@@ -15,6 +15,16 @@ feedback loop) and adds fixes for the brief's weaknesses:
 - **One variable at a time.** Every candidate differs from the current params
   in exactly one field, so attribution stays clean.
 - **Realistic costs.** Fee + slippage charged on every entry and exit.
+- **Execution cost gate** (`kestrel/cost_engine.py`). Set
+  `costs.min_edge_cost_multiple` (e.g. `2.0`) to block new entries and flips
+  unless the signal edge is at least that multiple of expected round-trip cost
+  (fees + slippage both sides, plus one day of funding). Off by default (`0`).
+  Backtests and live cycles use the same rule. Backtest metrics now report
+  `gross_pnl_total`, `net_pnl_total`, and `avg_gross_bps` / `avg_cost_bps` /
+  `avg_net_bps` per trade. By default the edge is the MA gap, a trend-strength
+  proxy. `kestrel/edge_model.py` fits a calibrated gap -> forward-return line on
+  the training window only; it is used in the `edge` report and is not wired
+  into live trading.
 - **No leakage by construction in selection.** Candidates are ranked on a
   validation window; promotion also has to clear a separate out-of-sample test
   gate against the frozen baseline.
@@ -110,6 +120,8 @@ are advisory until required checks are enabled.
 - `fetch [SYMBOL] [--interval 1d] [--limit 1000] [--out data/x.csv] [--source auto|binance|coinbase|hyperliquid]` — fetch closed bars only; Binance pages backwards via `endTime` past 1000 bars, Hyperliquid uses `candleSnapshot` (Coinbase fallback single-page)
 - `refresh [--source binance|coinbase|hyperliquid] [--symbol S] [--interval I] [--max-staleness-bars N] [--json]` — fetch closed bars into the state CSV, dedupe/gap-check, and fail closed if stale
 - `backtest [--window all|train|validation|test] [--json]`
+- `edge-register [--challenger state-challenger] [--name NAME] [--horizon 20] [--multiple 2]` — freeze a paper challenger: copies the champion config (paper broker, gate on, frozen edge model fit on all bars so far), snapshots the bars, and writes `PREREG.json` with the data hash and decision rules. Never overwrites an existing registration.
+- `edge [--horizon 10] [--folds 4] [--json]` — walk-forward test of the cost gate: gate off vs gap-as-edge vs fitted edge model, each fold fit on the past and tested on the next block
 - `paper [--window test]` — legacy historical window simulation: replay `backtest_window()` and append new closed trades to `state/ledger.csv` (idempotent: trades already recorded are skipped). The live loop (`serve`/`run`/`live`) uses the position state machine and continuous account ledger instead.
 - `live [--bootstrap latest|all] [--refresh] [--source S] [--symbol S] [--interval I] [--json]` — advance the persistent live position state machine through newly closed bars once; its fills feed the continuous account ledger
 - `position [--json]` — show persisted live position, entry price, open orders, cash and equity

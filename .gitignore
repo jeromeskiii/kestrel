@@ -7,3 +7,6 @@ data/*.csv
 .DS_Store
 .env
 .commandcode/
+state-challenger/*
+!state-challenger/PREREG.json
+!state-challenger/fills.csv

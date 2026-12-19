@@ -4,6 +4,7 @@ import math
 from dataclasses import dataclass
 from datetime import timedelta
 
+from .cost_engine import cost_summary, edge_for_gap, entry_passes_cost_gate
 from .data import Bar
 
 VOL_LOOKBACK_BARS = 20
@@ -205,6 +206,7 @@ def _compute_metrics(equity_curve, trades, initial_capital, ppy) -> dict:
         elif wins:
             metrics["profit_factor"] = None  # no losses
         metrics["avg_trade_pnl"] = round(sum(t.pnl for t in trades) / len(trades), 2)
+    metrics.update(cost_summary(trades))
     return metrics
 
 
@@ -216,6 +218,7 @@ def run_backtest(
     end_idx: int | None = None,
     initial_capital: float = 10000.0,
     funding_bps_per_day: float = 0.0,
+    edge_model=None,
 ) -> BacktestResult:
     """Event-driven backtest. Signals use close[t]; execution happens at open[t+1].
 
@@ -377,6 +380,14 @@ def run_backtest(
             if trend == -1 and not allow_short:
                 desired = 0
             elif gap < min_momentum:
+                desired = 0
+            # Cost gate only blocks opening or flipping; a held trend keeps running.
+            # Without a fitted edge model the MA gap stands in as the edge.
+            elif trend != side and not entry_passes_cost_gate(
+                edge_for_gap(costs, gap, edge_model),
+                costs,
+                funding_bps_per_day,
+            ):
                 desired = 0
             else:
                 desired = trend

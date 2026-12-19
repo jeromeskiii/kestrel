@@ -1,0 +1,2 @@
+fill_id,ts,order_id,client_order_id,symbol,side,quantity,price,fee,purpose,reduce_only,source
+live-fill-BTC-short-2026-12-18 00:00:00-entry,2026-12-18 00:00:00,live-entry-2026-12-18 00:00:00,kst-d157675abd9abf76,BTC,sell,0.00656,45701.138,0.13490976,entry,false,live_state

@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import argparse
+import copy
+import hashlib
 import json
 import os
+import shutil
 import sys
 import time
 from pathlib import Path
@@ -24,6 +27,8 @@ from .config import (
     lock_info,
     save_baseline,
     save_config,
+    _portable_data_path,
+    utc_now,
     set_mode,
     state_lock,
     state_paths,
@@ -37,6 +42,7 @@ from .data import (
     save_bars_csv,
     split_indices,
 )
+from .edge_model import freeze_edge_spec, walk_forward_edge_gate
 from .execution import ExecutionError, build_engine, load_execution_state
 from .ledger import append_trades, ledger_summary, load_ledger
 from .live_data import (
@@ -73,6 +79,7 @@ from .security import (
 from .venue import (
     VENUE_FEE_SCHEDULES,
     apply_venue_config,
+    funding_bps_per_day,
     validate_market_config,
 )
 from .wallet import WalletError, analyze_wallet
@@ -426,6 +433,95 @@ def cmd_backtest(args) -> int:
         print(json.dumps(out, indent=2))
     else:
         print(f"window={args.window}  {json.dumps(res.metrics)}")
+    return 0
+
+
+def cmd_edge(args) -> int:
+    cfg = load_config(args.state)
+    bars = load_csv(cfg["data_path"])
+    res = walk_forward_edge_gate(
+        bars,
+        cfg["params"],
+        cfg["costs"],
+        args.horizon,
+        n_folds=args.folds,
+        funding_bps_per_day=funding_bps_per_day(cfg),
+    )
+    if args.json:
+        print(json.dumps(res, indent=2))
+        return 0
+    print(f"walk-forward edge gate  horizon={res['horizon']} bars  folds={args.folds}")
+    for name, arm in res["pooled"].items():
+        print(
+            f"  {name:9s} trades={arm['trades']:4d}  "
+            f"avg_gross_bps={arm['avg_gross_bps']:8.2f}  avg_net_bps={arm['avg_net_bps']:8.2f}"
+        )
+    return 0
+
+
+def cmd_edge_register(args) -> int:
+    champion = load_config(args.state)
+    dest = Path(args.challenger)
+    if (dest / "config.json").exists():
+        print(f"{dest} is already registered; registrations are never overwritten")
+        return 1
+    dest.mkdir(parents=True, exist_ok=True)
+    snapshot = dest / "bars.csv"
+    shutil.copyfile(champion["data_path"], snapshot)
+    bars = load_csv(snapshot)
+    spec = freeze_edge_spec(bars, champion["params"], args.horizon)
+
+    cfg = copy.deepcopy(champion)
+    cfg["data_path"] = _portable_data_path(snapshot)
+    cfg["execution"]["broker"] = "paper"
+    cfg["costs"] = {
+        **champion["costs"],
+        "min_edge_cost_multiple": float(args.multiple),
+        "edge_model": spec,
+    }
+    save_config(dest, cfg)
+
+    prereg = {
+        "name": args.name,
+        "registered_at": utc_now(),
+        "data_sha256": hashlib.sha256(snapshot.read_bytes()).hexdigest(),
+        "data_bars": len(bars),
+        "last_bar_ts": bars[-1].ts.isoformat(),
+        "forward_start": "trades opened after last_bar_ts only; run `live --bootstrap latest`",
+        "params": champion["params"],
+        "costs": cfg["costs"],
+        "broker": "paper",
+        "comparison_arm": "gate_off replay of the same params on the same forward bars",
+        "decision_rules": {
+            "evaluate_only_at_closed_trades": [50, 75],
+            "kill_if": "at any point once 30 or more trades are closed: mean net bps < 0 -> retire",
+            "promote_if": (
+                "at a checkpoint (50 or 75 closed trades): mean net bps > 0, "
+                "t >= 2.2 (two-sided), and challenger mean net bps per closed trade > "
+                "gate_off mean net bps per closed trade on the same forward bars"
+            ),
+            "extend_if": (
+                "at 50 closed trades mean net bps > 0 but t < 2.2 -> continue to 75; "
+                "at 75 -> promote or retire, no further extension"
+            ),
+            "no_interim_peeking": (
+                "no promote/retire judgment between checkpoints or before 50 closed "
+                "trades; interim stats may be logged but not acted on"
+            ),
+            "gate_off_metric": (
+                "mean net bps per closed trade of the gate_off replay "
+                "(min_edge_cost_multiple=0, same params) over the same forward bars; "
+                "total return is reported but not part of the rule"
+            ),
+            "frozen": (
+                "no rule changes after the first counted trade (opened after "
+                "last_bar_ts, excluding the registration-bar trade); amendments only "
+                "before it, each logged in amendments"
+            ),
+        },
+    }
+    (dest / "PREREG.json").write_text(json.dumps(prereg, indent=2) + "\n")
+    print(json.dumps(prereg, indent=2))
     return 0
 
 
@@ -1281,6 +1377,24 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_position)
 
+    p = sub.add_parser(
+        "edge-register",
+        help="freeze a paper challenger (fitted edge gate) and write PREREG.json",
+    )
+    _add_state(p)
+    p.add_argument("--challenger", default="state-challenger")
+    p.add_argument("--name", default="edge-h20-2x")
+    p.add_argument("--horizon", type=int, default=20)
+    p.add_argument("--multiple", type=float, default=2.0)
+    p.set_defaults(func=cmd_edge_register)
+    p = sub.add_parser(
+        "edge", help="walk-forward test of the calibrated edge gate vs gate-off"
+    )
+    _add_state(p)
+    p.add_argument("--horizon", type=int, default=10, help="forward return horizon in bars")
+    p.add_argument("--folds", type=int, default=4)
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_edge)
     p = sub.add_parser("backtest", help="backtest current strategy params")
     _add_state(p)
     p.add_argument("--window", default="all", choices=["all", "train", "validation", "test"])

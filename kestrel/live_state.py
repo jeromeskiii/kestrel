@@ -18,6 +18,7 @@ from .config import (
     state_paths,
     utc_now,
 )
+from .cost_engine import edge_for_gap, entry_passes_cost_gate
 from .data import (
     _parse_ts as parse_timestamp,
     filter_closed_bars,
@@ -670,6 +671,16 @@ class LivePositionStateMachine:
         )
         return trade, "close"
 
+    def _blocks_entry_on_cost(self, trend: int, gap: float, costs: dict) -> bool:
+        """Cost gate for opening or flipping; a held same-side trend is never gated."""
+        pos = self.state.get("position")
+        current_side = 0 if pos is None else (1 if pos["side"] == "long" else -1)
+        if trend == current_side:
+            return False
+        return not entry_passes_cost_gate(
+            edge_for_gap(costs, gap), costs, funding_bps_per_day(self.cfg)
+        )
+
     def _process_bar_broker(
         self, bar, i: int, fast, slow, vols, params: dict, costs: dict
     ):
@@ -684,6 +695,8 @@ class LivePositionStateMachine:
             if trend == -1 and not bool(params.get("allow_short", True)):
                 desired = 0
             elif gap < float(params.get("min_momentum_pct", 0.0)):
+                desired = 0
+            elif self._blocks_entry_on_cost(trend, gap, costs):
                 desired = 0
             else:
                 desired = trend
@@ -1119,6 +1132,8 @@ class LivePositionStateMachine:
             if trend == -1 and not bool(params.get("allow_short", True)):
                 desired = 0
             elif gap < float(params.get("min_momentum_pct", 0.0)):
+                desired = 0
+            elif self._blocks_entry_on_cost(trend, gap, costs):
                 desired = 0
             else:
                 desired = trend

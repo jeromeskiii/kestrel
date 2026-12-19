@@ -47,7 +47,9 @@ PARAM_GRID = {
 # Retail-conservative taker fee + slippage (per side). Binance VIP0 spot is
 # ~10 bps, but retail venues/tiers commonly run 25-60 bps; configure or use
 # --venue to match the actual account tier.
-DEFAULT_COSTS = {"fee_bps": 25.0, "slippage_bps": 10.0}
+# min_edge_cost_multiple: entries need expected edge >= multiple x round-trip
+# cost (see cost_engine). 0 disables the gate so existing behaviour is unchanged.
+DEFAULT_COSTS = {"fee_bps": 25.0, "slippage_bps": 10.0, "min_edge_cost_multiple": 0.0}
 DEFAULT_RISK = {
     "max_position_notional": 10000.0,
     "max_daily_loss_pct": 5.0,
