@@ -816,13 +816,22 @@ def cmd_edge_register(args) -> int:
         return 1
     dest.mkdir(parents=True, exist_ok=True)
     snapshot = dest / "bars.csv"
-    shutil.copyfile(champion["data_path"], snapshot)
+    shutil.copyfile(args.data or champion["data_path"], snapshot)
     bars = load_csv(snapshot)
     spec = freeze_edge_spec(bars, champion["params"], args.horizon)
 
     cfg = copy.deepcopy(champion)
     cfg["data_path"] = _portable_data_path(snapshot)
     cfg["execution"]["broker"] = "paper"
+    if args.symbol:
+        # The champion's BTC instrument spec must not carry over to another market.
+        # Live refresh re-aligns lot size from Hyperliquid meta.
+        symbol = args.symbol.strip().upper()
+        cfg["data"]["symbol"] = symbol
+        cfg["execution"]["symbol"] = symbol
+        cfg["execution"]["instruments"] = {
+            symbol: {"tick_size": 0.01, "lot_size": 0.0001, "min_notional": 10.0}
+        }
     cfg["costs"] = {
         **champion["costs"],
         "min_edge_cost_multiple": float(args.multiple),
@@ -1741,6 +1750,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--name", default="edge-h20-2x")
     p.add_argument("--horizon", type=int, default=20)
     p.add_argument("--multiple", type=float, default=2.0)
+    p.add_argument("--data", help="bars CSV to snapshot (default: champion data_path)")
+    p.add_argument("--symbol", help="market for the challenger, e.g. ETH (default: champion symbol)")
     p.set_defaults(func=cmd_edge_register)
     p = sub.add_parser(
         "edge", help="walk-forward test of the calibrated edge gate vs gate-off"
