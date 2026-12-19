@@ -45,6 +45,14 @@ from .data import (
 from .drift import drift_report
 from .edge_model import freeze_edge_spec, walk_forward_edge_gate
 from .execution import ExecutionError, build_engine, load_execution_state
+from .funding import (
+    FUNDING_ARMS,
+    aggregate_daily_funding,
+    fetch_hyperliquid_funding,
+    load_daily_funding,
+    run_funding_research,
+    write_daily_funding,
+)
 from .ledger import append_trades, ledger_summary, load_ledger
 from .live_data import (
     load_data_status,
@@ -531,6 +539,149 @@ def cmd_research(args) -> int:
                     f"gross={m['avg_gross_bps']:7.2f}  cost={m['avg_cost_bps']:6.2f}  "
                     f"net={m['avg_net_bps']:7.2f}  t={m['naive_t']:5.2f}  "
                     f"ci95=[{m['ci95_low']:7.2f}, {m['ci95_high']:7.2f}]"
+                )
+    return 0
+
+
+def cmd_funding_fetch(args) -> int:
+    """Fetch Hyperliquid funding history and write daily funding CSVs."""
+    from datetime import datetime, timezone
+
+    symbols = [s.strip().upper() for s in args.symbols.split(",") if s.strip()]
+    if not symbols:
+        print("symbols must contain at least one coin")
+        return 1
+    start_dt = datetime.strptime(args.start, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+    start_ms = int(start_dt.timestamp() * 1000)
+    end_ms = None
+    if args.end:
+        end_dt = datetime.strptime(args.end, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+        end_ms = int(end_dt.timestamp() * 1000)
+    out_dir = Path(args.out_dir)
+    for symbol in symbols:
+        try:
+            rows = fetch_hyperliquid_funding(symbol, start_ms, end_ms)
+        except Exception as exc:  # noqa: BLE001
+            print(f"{symbol}: fetch error: {exc}")
+            return 1
+        daily = aggregate_daily_funding(rows)
+        path = out_dir / f"funding_{symbol.lower()}.csv"
+        write_daily_funding(daily, path)
+        days = sorted(daily)
+        first = days[0] if days else None
+        last = days[-1] if days else None
+        print(
+            f"{symbol}: rows={len(rows)} days={len(days)} "
+            f"range={first}..{last} -> {path}"
+        )
+    return 0
+
+
+def _parse_funding_dataset_specs(raw_specs, cfg):
+    symbol = str(cfg.get("data", {}).get("symbol", "BTC")).lower()
+    specs = list(raw_specs or [])
+    if not specs:
+        bars_path = cfg["data_path"]
+        funding_path = str(Path(bars_path).parent / f"funding_{symbol}.csv")
+        specs = [f"{Path(bars_path).stem}={bars_path},{funding_path}"]
+    out = []
+    for spec in specs:
+        if "=" in spec:
+            name, rest = spec.split("=", 1)
+        else:
+            rest = spec
+            name = Path(rest.split(",", 1)[0]).stem
+        paths = [p.strip() for p in rest.split(",")]
+        if len(paths) != 2 or not paths[0] or not paths[1]:
+            raise ValueError(
+                f"dataset must be NAME=BARS_PATH,FUNDING_PATH (got {spec!r})"
+            )
+        out.append((name.strip(), paths[0], paths[1]))
+    return out
+
+
+def cmd_funding(args) -> int:
+    """Read-only funding-carry test: signal, walk-forward, cost stress, bootstrap."""
+    cfg = load_config(args.state)
+    try:
+        specs = _parse_funding_dataset_specs(args.dataset, cfg)
+    except ValueError as exc:
+        print(f"funding: {exc}")
+        return 1
+    cost_multiples = [float(x.strip()) for x in args.cost_multiples.split(",") if x.strip()]
+    if not cost_multiples:
+        print("cost-multiples must contain at least one positive number")
+        return 1
+    datasets = []
+    for name, bars_path, funding_path in specs:
+        try:
+            bars = load_csv(bars_path)
+            daily = load_daily_funding(funding_path)
+        except Exception as exc:  # noqa: BLE001
+            print(f"funding: {name}: {exc}")
+            return 1
+        datasets.append((name, bars, daily))
+    res = run_funding_research(
+        datasets,
+        cfg["costs"],
+        lookback=args.lookback,
+        n_folds=args.folds,
+        cost_multiples=cost_multiples,
+        funding_multiple=args.funding_multiple,
+        n_boot=args.bootstrap_iters,
+        seed=args.seed,
+    )
+    if args.json:
+        print(json.dumps(res, indent=2))
+        return 0
+    print(
+        f"funding carry  lookback={res['lookback']}  folds={res['n_folds']}  "
+        f"boot={res['n_boot']}  seed={res['seed']}  "
+        f"funding_mult={res['funding_multiple']:g}x"
+    )
+    for asset in res["assets"]:
+        print(
+            f"\n[{asset['name']}] bars={asset['bars']}  "
+            f"funding_days={asset['funding_days']}"
+        )
+        for arm_name in FUNDING_ARMS:
+            arm = asset["arms"][arm_name]
+            m = arm["full"]
+            e = arm["episodes"]
+            print(
+                f"  {arm_name:16s} days={m['days']:4d}  ann={m['ann_return_pct']:7.2f}%  "
+                f"vol={m['ann_vol_pct']:6.2f}%  sharpe={m['sharpe']:5.2f}  "
+                f"t={m['naive_t']:5.2f}  boot_t={m['boot_t']:5.2f}  "
+                f"ci95_ann=[{m['ci95_low_ann_pct']:7.2f}%, {m['ci95_high_ann_pct']:7.2f}%]  "
+                f"trades={e['trades']:3d}  net_bps={e['avg_net_bps']:7.2f}  "
+                f"win={e['win_rate_pct']:4.1f}%"
+            )
+        print("  cost stress (ann_return_pct / sharpe):")
+        for mult_key, arms in asset["cost_stress"].items():
+            parts = [
+                f"{name}={arms[name]['ann_return_pct']:.2f}%/{arms[name]['sharpe']:.2f}"
+                for name in FUNDING_ARMS
+            ]
+            print(f"    {mult_key:4s} " + "  ".join(parts))
+        print("  walk-forward folds (mean daily net bps per fold):")
+        for arm_name in FUNDING_ARMS:
+            folds = asset["arms"][arm_name]["folds"]
+            parts = [
+                f"f{f['fold']}={f['returns']['mean_daily_bps']:.2f}" for f in folds
+            ]
+            print(f"    {arm_name:16s} " + "  ".join(parts))
+    if len(res["assets"]) > 1:
+        print("\n[equal-weight portfolio across assets]")
+        for mult_key, arms in res["pooled_equal_weight"].items():
+            print(f"  cost={mult_key}")
+            for arm_name in FUNDING_ARMS:
+                m = arms[arm_name]
+                print(
+                    f"    {arm_name:16s} days={m['days']:4d}  "
+                    f"ann={m['ann_return_pct']:7.2f}%  vol={m['ann_vol_pct']:6.2f}%  "
+                    f"sharpe={m['sharpe']:5.2f}  t={m['naive_t']:5.2f}  "
+                    f"boot_t={m['boot_t']:5.2f}  "
+                    f"ci95_ann=[{m['ci95_low_ann_pct']:7.2f}%, {m['ci95_high_ann_pct']:7.2f}%]"
                 )
     return 0
 
@@ -1529,6 +1680,34 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_research)
+    p = sub.add_parser(
+        "funding-fetch",
+        help="fetch Hyperliquid funding history into daily funding CSVs",
+    )
+    p.add_argument("--symbols", default="BTC", help="comma-separated coins, e.g. BTC,ETH,SOL")
+    p.add_argument("--start", default="2023-01-01", help="start date YYYY-MM-DD (UTC)")
+    p.add_argument("--end", default=None, help="end date YYYY-MM-DD (UTC); default now")
+    p.add_argument("--out-dir", default="data", help="output directory")
+    p.set_defaults(func=cmd_funding_fetch)
+    p = sub.add_parser(
+        "funding",
+        help="read-only funding-carry test (walk-forward, cost stress, bootstrap)",
+    )
+    _add_state(p)
+    p.add_argument(
+        "--dataset",
+        action="append",
+        default=[],
+        help="repeatable NAME=BARS_CSV,FUNDING_CSV; defaults to state data_path + data/funding_<symbol>.csv",
+    )
+    p.add_argument("--lookback", type=int, default=7, help="trailing funding mean lookback in days")
+    p.add_argument("--folds", type=int, default=4)
+    p.add_argument("--cost-multiples", default="1,1.5,2", help="comma-separated spread cost multiples")
+    p.add_argument("--funding-multiple", type=float, default=1.0, help="scale funding income (stress)")
+    p.add_argument("--bootstrap-iters", type=int, default=1000)
+    p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_funding)
     p = sub.add_parser("drift", help="read-only drift check of the frozen edge model")
     _add_state(p)
     p.add_argument("--data", default=None, help="CSV path; defaults to state data_path")
