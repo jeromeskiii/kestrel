@@ -42,6 +42,7 @@ from .data import (
     save_bars_csv,
     split_indices,
 )
+from .drift import drift_report
 from .edge_model import freeze_edge_spec, walk_forward_edge_gate
 from .execution import ExecutionError, build_engine, load_execution_state
 from .ledger import append_trades, ledger_summary, load_ledger
@@ -531,6 +532,40 @@ def cmd_research(args) -> int:
                     f"net={m['avg_net_bps']:7.2f}  t={m['naive_t']:5.2f}  "
                     f"ci95=[{m['ci95_low']:7.2f}, {m['ci95_high']:7.2f}]"
                 )
+    return 0
+
+
+def cmd_drift(args) -> int:
+    """Read-only drift check of the frozen edge model against realized returns."""
+    cfg = load_config(args.state)
+    spec = cfg["costs"].get("edge_model")
+    if not spec:
+        print(f"no frozen edge_model in {args.state}/config.json (run edge-register first)")
+        return 1
+    bars = load_csv(args.data or cfg["data_path"])
+    try:
+        rep = drift_report(bars, cfg["params"], spec, window=args.window)
+    except ValueError as exc:
+        print(f"drift: {exc}")
+        return 1
+    if args.json:
+        print(json.dumps(rep, indent=2))
+        return 0
+    print(
+        f"drift  status={rep['status']}  frozen_slope={rep['frozen_slope']:.4f}  "
+        f"horizon={rep['horizon']}  bars_after_fit={rep['bars_after_fit']}"
+    )
+    for b in rep["blocks"]:
+        tag = "in " if b["in_sample"] else "OOS"
+        if b["t_effective"] is None:
+            print(f"  {tag} {b['start_ts'][:10]}..{b['end_ts'][:10]}  {b['status']}")
+            continue
+        print(
+            f"  {tag} {b['start_ts'][:10]}..{b['end_ts'][:10]}  n={b['n']:3d}  "
+            f"resid={b['mean_residual'] * 1e4:8.1f}bps  t_eff={b['t_effective']:5.2f}  "
+            f"refit_slope={b['refit_slope'] if b['refit_slope'] is None else round(b['refit_slope'], 3)}  "
+            f"{b['status']}"
+        )
     return 0
 
 
@@ -1494,6 +1529,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_research)
+    p = sub.add_parser("drift", help="read-only drift check of the frozen edge model")
+    _add_state(p)
+    p.add_argument("--data", default=None, help="CSV path; defaults to state data_path")
+    p.add_argument("--window", type=int, default=120, help="block size in bars")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_drift)
     p = sub.add_parser("backtest", help="backtest current strategy params")
     _add_state(p)
     p.add_argument("--window", default="all", choices=["all", "train", "validation", "test"])
