@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import timedelta
 
@@ -219,6 +220,7 @@ def run_backtest(
     initial_capital: float = 10000.0,
     funding_bps_per_day: float = 0.0,
     edge_model=None,
+    entry_allowed: Sequence[bool] | None = None,
 ) -> BacktestResult:
     """Event-driven backtest. Signals use close[t]; execution happens at open[t+1].
 
@@ -388,6 +390,8 @@ def run_backtest(
                 costs,
                 funding_bps_per_day,
             ):
+                desired = 0
+            elif trend != side and entry_allowed is not None and not entry_allowed[t]:
                 desired = 0
             else:
                 desired = trend
