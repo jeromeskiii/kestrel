@@ -27,20 +27,15 @@ class EdgeModel:
         return self.intercept + self.slope * gap
 
 
-def fit_edge_model(
+def gap_forward_pairs(
     bars,
     fast_ma: int,
     slow_ma: int,
     horizon: int,
     start_idx: int,
     end_idx: int,
-) -> EdgeModel:
-    """Fit gap -> signed forward return using only bars in [start_idx, end_idx).
-
-    The target at bar t uses close[t + horizon], so t is limited to
-    `end_idx - horizon`. That keeps every label inside the training window and
-    stops test-window prices from leaking into the fit.
-    """
+) -> tuple[list[float], list[float]]:
+    """Build (MA gap, signed forward return) pairs strictly inside [start_idx, end_idx)."""
     if horizon < 1:
         raise ValueError("horizon must be at least 1 bar")
     closes = [b.close for b in bars]
@@ -58,6 +53,24 @@ def fit_edge_model(
         fwd = closes[t + horizon] / closes[t] - 1.0
         xs.append(abs(f - s) / s)
         ys.append(trend * fwd)
+    return xs, ys
+
+
+def fit_edge_model(
+    bars,
+    fast_ma: int,
+    slow_ma: int,
+    horizon: int,
+    start_idx: int,
+    end_idx: int,
+) -> EdgeModel:
+    """Fit gap -> signed forward return using only bars in [start_idx, end_idx).
+
+    The target at bar t uses close[t + horizon], so t is limited to
+    `end_idx - horizon`. That keeps every label inside the training window and
+    stops test-window prices from leaking into the fit.
+    """
+    xs, ys = gap_forward_pairs(bars, fast_ma, slow_ma, horizon, start_idx, end_idx)
     n = len(xs)
     if n < MIN_SAMPLES:
         raise ValueError(f"edge model needs at least {MIN_SAMPLES} samples, got {n}")
