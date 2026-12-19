@@ -91,6 +91,19 @@ $PY -m kestrel status
 
 Or run `sh demo.sh` (uses `state-demo/`).
 
+## CI
+
+GitHub Actions (`.github/workflows/ci.yml`) runs on pushes to `main` and on
+pull requests:
+
+- Python 3.12
+- Ruff `0.15.13` (`python -m ruff check .`)
+- Unit tests (`python -m unittest discover -s tests -v`)
+
+The workflow has read-only contents permission and cancels superseded runs.
+Branch protection may be unavailable on private/free plans, so green checks
+are advisory until required checks are enabled.
+
 ## Commands
 
 - `init [--data CSV] [--bars N] [--seed S] [--capital C] [--force] [--state DIR] [--tiny] [--ip-allowlist CIDRS] [--api-key-source env|keychain] [--source synthetic|file|binance|coinbase|hyperliquid] [--venue retail_conservative|binance_spot|coinbase_spot|kraken_spot|binance_usdm|retail_futures|hyperliquid] [--hyperliquid-network mainnet|testnet] [--allow-short] [--symbol S] [--interval I] [--refresh] [--max-staleness-bars N]` — `--allow-short` is rejected on spot venues; futures/margin venues enable it plus funded shorting; `--tiny` sets $100 capital and tight caps
@@ -153,7 +166,7 @@ python3 -m kestrel wallet 0xWALLET --no-latency --no-timing --json
 Validation (2026-12-17, Python 3.14.4 / pytest 9.1.1):
 - Unit/CLI coverage in `tests/test_wallet.py` (round-trips, flips, skill
   metrics, report/charts paths, CLI wiring) — included in full suite
-  **177 passed / 0 failed**.
+  **183 passed / 0 failed**.
 - Live smoke against public Hyperliquid wallet `0x5661…cbf5` (no key): report
   + `metrics.json` + `charts.svg` written under `reports/<address>/` using
   public info API fills/funding/account state and Binance Vision 1s latency
@@ -797,10 +810,9 @@ scheduled closed-bar refresh/UTC/dedupe/gap/staleness fail-closed data loop
 locking plus durable promotion-intent/restart reconciliation and broker-order
 crash recovery (`tests/test_safety.py`, 9 tests). Targeted command:
 `python3 -m pytest tests/test_live_data.py tests/test_safety.py -q
--p no:cacheprovider` -> 37 passed. Full suite after wallet forensics:
-`python3 -m pytest tests/ -q -p no:cacheprovider` -> **177 passed** / 0 failed
-/ 0 skipped / 0 blocked (baseline `main` 9ff7f23: 31 passed; prior ops/security
-baseline: 147 passed).
+-p no:cacheprovider` -> 37 passed. Current full suite:
+`python3 -m unittest discover -s tests -q` -> **183 tests, OK**
+(baseline `main` 9ff7f23: 31 passed; prior ops/security baseline: 147 passed).
 
 The Hyperliquid wallet forensic analyzer adds `kestrel/wallet.py`, the
 `wallet` CLI command, and `tests/test_wallet.py`. It mirrors Polymarket-style
@@ -811,7 +823,8 @@ verify commands and the 2026-12-17 live smoke on `0x5661…cbf5`.
 Verify locally:
 
 ```sh
-python3 -m pytest tests/ -q -p no:cacheprovider   # 177 tests
+python3 -m unittest discover -s tests -v           # 183 tests
+python3 -m ruff check .                            # matches CI
 python3 -m pytest tests/test_wallet.py -q -p no:cacheprovider
 python3 -m kestrel paper --state state             # run twice: second prints new_trades=0
 python3 -m kestrel mode write --state state
@@ -833,7 +846,8 @@ crash/concurrency safety update 136 passed / 0 failed / 0 skipped; after the
 ops/security update 147 passed / 0 failed / 0 skipped; after the Hyperliquid
 wallet forensic analyzer (**WALLET-HL-1** parity with Polymarket wallet reports,
 including 1s/2s/5s/10s/30s/60s latency alignment) **177 passed** / 0 failed /
-0 skipped. End-to-end CLI checks confirmed: a
+0 skipped; after Hyperliquid live trading and perp-equity fixes **183 passed**
+/ 0 failed / 0 skipped. End-to-end CLI checks confirmed: a
 second `paper` reports `new_trades=0` with `ledger_trades` unchanged; repeated
 `serve --once` leaves ledger totals unchanged; an applied review leaves
 `mode=read_only` and the next review only proposes; `init --force` leaves only
