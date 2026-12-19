@@ -415,28 +415,40 @@ class HyperliquidBrokerTests(unittest.TestCase):
             with self.assertRaises(TransientBrokerError):
                 broker.get_balances()
 
-    def test_unified_account_uses_perp_account_value_not_spot_collateral(self):
+    def test_unified_account_uses_spot_usdc_collateral(self):
         with tempfile.TemporaryDirectory() as tmp:
             info = FakeInfo()
+            info.payloads["userAbstraction"] = "unifiedAccount"
             info.payloads["clearinghouseState"] = {
-                "marginSummary": {"accountValue": "1.34", "totalMarginUsed": "0.67"},
+                "marginSummary": {"accountValue": "0.0", "totalMarginUsed": "0.0"},
                 "withdrawable": "0.0",
                 "assetPositions": [],
             }
-            info.payloads["webData3"] = {
-                "userState": {"abstraction": "unifiedAccount"}
-            }
             info.payloads["spotClearinghouseState"] = {
                 "balances": [
-                    {"coin": "USDC", "token": 0, "total": "1002.52", "hold": "1.34"}
+                    {"coin": "USDC", "token": 0, "total": "1002.52", "hold": "10.0"}
                 ],
-                "tokenToAvailableAfterMaintenance": [[0, "1002.35"]],
+                "tokenToAvailableAfterMaintenance": [[0, "992.52"]],
             }
             broker = make_broker(tmp, info=info)
             balances = broker.get_balances()
-            self.assertEqual(balances["USDC"]["total"], 1.34)
-            self.assertEqual(balances["USDC"]["free"], 0.67)
-            self.assertEqual(balances["USDC"]["locked"], 0.67)
+            self.assertEqual(balances["USDC"]["total"], 1002.52)
+            self.assertEqual(balances["USDC"]["free"], 992.52)
+            self.assertEqual(balances["USDC"]["locked"], 10.0)
+
+    def test_unified_account_fails_closed_without_spot_usdc(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            info = FakeInfo()
+            info.payloads["userAbstraction"] = "unifiedAccount"
+            info.payloads["spotClearinghouseState"] = {"balances": []}
+            broker = make_broker(tmp, info=info)
+            with self.assertRaises(TransientBrokerError):
+                broker.get_balances()
+            info.payloads["spotClearinghouseState"] = {
+                "balances": [{"coin": "USDC", "total": "10.0", "hold": "12.0"}]
+            }
+            with self.assertRaises(TransientBrokerError):
+                broker.get_balances()
 
     def test_filters_unmanaged_symbols_from_positions_orders_and_fills(self):
         with tempfile.TemporaryDirectory() as tmp:

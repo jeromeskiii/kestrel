@@ -613,10 +613,11 @@ python -m kestrel order buy --qty 0.5 --stop-loss 95 --take-profit 110 --intent-
   the stop-loss and take-profit orders to the actual filled quantity. If a
   protective order is rejected, the resting sibling is canceled and the result
   reports `protection_status: failed` (and the CLI exits non-zero).
-- **Reconciliation:** Hyperliquid balances use perp
-  `clearinghouseState.marginSummary.accountValue`, not unified spot USDC
-  (which can be much larger than the perp allocation); missing/invalid perp
-  balances fail closed. `ExecutionEngine.reconcile()` compares broker balances,
+- **Reconciliation:** Hyperliquid balances use spot USDC for unified accounts
+  (`userAbstraction == "unifiedAccount"`, where all collateral sits in spot
+  and perp `clearinghouseState.marginSummary` is only a perp sub-bucket), and
+  perp `clearinghouseState.marginSummary.accountValue` for default accounts.
+  Missing/invalid balances fail closed. `ExecutionEngine.reconcile()` compares broker balances,
   positions, and open orders against `state/execution.json`, updates local
   state to broker truth, adopts unknown open orders, syncs terminal order
   states, and flags unprotected positions (missing/undersized stop-loss). It

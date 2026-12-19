@@ -417,8 +417,55 @@ class HyperliquidBroker(BrokerAdapter):
         return px if px > 0 else None
 
     def get_balances(self) -> dict[str, dict[str, float]]:
-        # Size perp trades against perp accountValue, not the unified wallet's
-        # spot USDC (which may be much larger than the perp allocation).
+        # Unified accounts hold all collateral as spot USDC and draw perp margin
+        # directly from it, so clearinghouseState.marginSummary is only a perp
+        # sub-bucket (often zero when flat). Default accounts keep perp margin
+        # in clearinghouseState, separate from any spot USDC.
+        abstraction = self._post_info(
+            {"type": "userAbstraction", "user": self.account_address}
+        )
+        if str(abstraction or "").strip() == "unifiedAccount":
+            return self._unified_spot_balance()
+        return self._perp_balance()
+
+    def _unified_spot_balance(self) -> dict[str, dict[str, float]]:
+        data = self._post_info(
+            {"type": "spotClearinghouseState", "user": self.account_address}
+        )
+        rows = data.get("balances") if isinstance(data, dict) else None
+        usdc = None
+        for row in rows or []:
+            if isinstance(row, dict) and str(row.get("coin") or "").upper() == "USDC":
+                usdc = row
+                break
+        if not isinstance(usdc, dict) or "total" not in usdc:
+            raise TransientBrokerError(
+                "missing USDC spot balance for unified account"
+            )
+        try:
+            total = float(usdc["total"])
+            hold = float(usdc.get("hold", 0.0) or 0.0)
+        except (ValueError, TypeError) as exc:
+            raise TransientBrokerError("invalid unified spot balance") from exc
+        if (
+            not math.isfinite(total)
+            or not math.isfinite(hold)
+            or total < 0
+            or hold < 0
+            or hold > total + 1e-8
+        ):
+            raise TransientBrokerError("invalid unified spot balance")
+        free = max(0.0, total - hold)
+        locked = total - free
+        return {
+            "USDC": {
+                "free": round(free, 8),
+                "locked": round(locked, 8),
+                "total": round(total, 8),
+            }
+        }
+
+    def _perp_balance(self) -> dict[str, dict[str, float]]:
         data = self._post_info(
             {"type": "clearinghouseState", "user": self.account_address}
         )
@@ -434,8 +481,6 @@ class HyperliquidBroker(BrokerAdapter):
             raise TransientBrokerError("invalid perp account balance") from exc
         if not math.isfinite(total) or not math.isfinite(used) or total < 0 or used < 0:
             raise TransientBrokerError("invalid perp account balance")
-        # withdrawable may be zero for unified accounts even when accountValue
-        # is positive; remaining perp margin is the conservative sizing budget.
         free = max(0.0, total - used)
         locked = total - free
         return {
