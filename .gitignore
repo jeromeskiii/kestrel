@@ -10,3 +10,6 @@ data/*.csv
 state-challenger/*
 !state-challenger/PREREG.json
 !state-challenger/fills.csv
+state-challenger-eth/*
+!state-challenger-eth/PREREG.json
+!state-challenger-eth/fills.csv

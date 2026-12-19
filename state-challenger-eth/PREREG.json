@@ -1,0 +1,49 @@
+{
+  "name": "edge-h20-2x-eth",
+  "registered_at": "2026-12-19T11:12:09Z",
+  "data_sha256": "8d21f93bfacfc0eaa0ba79104d3d71bbbde83b387c1ae2f3884e5198067d22b8",
+  "data_bars": 2001,
+  "last_bar_ts": "2026-12-18T00:00:00",
+  "forward_start": "trades opened after last_bar_ts only; run `live --bootstrap latest`",
+  "params": {
+    "allow_short": true,
+    "fast_ma": 20,
+    "min_momentum_pct": 0.0,
+    "position_size_pct": 0.5,
+    "slow_ma": 50,
+    "stop_loss_pct": 0.05,
+    "take_profit_pct": 0.12,
+    "vol_target_pct": 0.0
+  },
+  "costs": {
+    "fee_bps": 4.5,
+    "slippage_bps": 5.0,
+    "min_edge_cost_multiple": 2.0,
+    "edge_model": {
+      "horizon": 20,
+      "intercept": 0.00428375081609327,
+      "slope": -0.0020199529801280176,
+      "samples": 1932,
+      "fit_window": [
+        0,
+        2001
+      ],
+      "fit_last_bar_ts": "2026-12-18T00:00:00"
+    }
+  },
+  "broker": "paper",
+  "comparison_arm": "gate_off replay of the same params on the same forward bars",
+  "decision_rules": {
+    "evaluate_only_at_closed_trades": [
+      30,
+      50,
+      75
+    ],
+    "kill_if": "at checkpoint 30 closed trades: mean net bps < 0 -> retire (futility stop); at checkpoint 50 or 75 closed trades: mean net bps <= 0, or promote_if not met at 75 -> retire",
+    "promote_if": "at checkpoint 50 or 75 closed trades: mean net bps > 0, t >= 2.2 (two-sided), and challenger mean net bps per closed trade > gate_off mean net bps per closed trade on the same forward bars",
+    "extend_if": "at 30 closed trades: mean net bps >= 0 -> continue to 50; at 50 closed trades: mean net bps > 0 and promote_if not met -> continue to 75; at 75 -> promote or retire, no further extension",
+    "no_interim_peeking": "no promote/retire judgment except at the fixed checkpoints (30, 50, 75 closed trades); 30 is futility-only (cannot promote); interim stats may be logged but not acted on",
+    "gate_off_metric": "mean net bps per closed trade of the gate_off replay (min_edge_cost_multiple=0, same params) over the same forward bars; total return is reported but not part of the rule",
+    "frozen": "no rule changes after the first counted trade (opened after last_bar_ts, excluding the registration-bar trade); amendments only before it, each logged in amendments"
+  }
+}

@@ -145,6 +145,8 @@ class RegisterChallengerTests(unittest.TestCase):
                 name="test-prereg",
                 horizon=20,
                 multiple=2.0,
+                data=None,
+                symbol=None,
             )
             self.assertEqual(cmd_edge_register(args), 0)
             self.assertEqual((champ_dir / "config.json").read_text(), champ_before)
@@ -163,6 +165,42 @@ class RegisterChallengerTests(unittest.TestCase):
 
             # A second registration must refuse, so a pre-registration is never replaced.
             self.assertEqual(cmd_edge_register(args), 1)
+
+    def test_register_other_asset_uses_its_own_data_and_symbol(self):
+        import argparse
+        import json
+        import tempfile
+
+        from kestrel.cli import cmd_edge_register
+        from kestrel.config import init_state, load_config
+        from kestrel.data import save_bars_csv
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            champ_dir = tmp_path / "state"
+            btc = tmp_path / "btc.csv"
+            eth = tmp_path / "eth.csv"
+            save_bars_csv(synthetic(400), btc)
+            save_bars_csv(synthetic(300), eth)
+            init_state(champ_dir, btc)
+            dest = tmp_path / "challenger-eth"
+            args = argparse.Namespace(
+                state=str(champ_dir),
+                challenger=str(dest),
+                name="test-eth",
+                horizon=20,
+                multiple=2.0,
+                data=str(eth),
+                symbol="eth",
+            )
+            self.assertEqual(cmd_edge_register(args), 0)
+
+            cfg = load_config(dest)
+            self.assertEqual(cfg["data"]["symbol"], "ETH")
+            self.assertEqual(cfg["execution"]["symbol"], "ETH")
+            self.assertEqual(set(cfg["execution"]["instruments"]), {"ETH"})
+            prereg = json.loads((dest / "PREREG.json").read_text())
+            self.assertEqual(prereg["data_bars"], 300)
 
 
 if __name__ == "__main__":
