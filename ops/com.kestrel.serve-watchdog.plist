@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.kestrel.serve-watchdog</string>
+    <!-- Installed to ~/Library/LaunchAgents. Runs at login, then hourly, so a reboot
+         brings the champion serve daemon back without a Cloudroom thread. -->
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/bash</string>
+        <string>/Users/ohmskiii/Builds/ProjectBuilds/kestrel/ops/serve-watchdog.sh</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>StartInterval</key>
+    <integer>3600</integer>
+    <!-- Only the watchdog's problem output lands here; a healthy run prints nothing. -->
+    <key>StandardOutPath</key>
+    <string>/Users/ohmskiii/Builds/ProjectBuilds/kestrel/state/watchdog.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Users/ohmskiii/Builds/ProjectBuilds/kestrel/state/watchdog.log</string>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    </dict>
+</dict>
+</plist>
