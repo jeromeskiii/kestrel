@@ -35,3 +35,10 @@ jobs:
 
       - name: Tests
         run: python -m unittest discover -s tests -v
+
+      - name: Parity tests (backtrader, optional dev dependency)
+        run: |
+          python -m venv .venv-cross
+          .venv-cross/bin/python -m pip install --upgrade pip
+          .venv-cross/bin/python -m pip install backtrader==1.9.78.123
+          .venv-cross/bin/python -m unittest discover -s tests -p "test_backtest_parity.py" -v
