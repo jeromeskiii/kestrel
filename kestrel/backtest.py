@@ -345,7 +345,7 @@ def run_backtest(
                 if hit_sl:
                     close_position(min(sl, bar.open), t, bar.ts, "stop_loss")
                 elif hit_tp:
-                    close_position(tp, t, bar.ts, "take_profit")
+                    close_position(max(tp, bar.open), t, bar.ts, "take_profit")
             else:
                 sl = entry_price * (1.0 + stop_loss) if stop_loss > 0 else None
                 tp = entry_price * (1.0 - take_profit) if take_profit > 0 else None
@@ -354,7 +354,7 @@ def run_backtest(
                 if hit_sl:
                     close_position(max(sl, bar.open), t, bar.ts, "stop_loss")
                 elif hit_tp:
-                    close_position(tp, t, bar.ts, "take_profit")
+                    close_position(min(tp, bar.open), t, bar.ts, "take_profit")
 
         # 2b) Funding accrual on an open futures/margin position (per day).
         if side != 0 and funding_rate != 0.0 and t > start_idx:

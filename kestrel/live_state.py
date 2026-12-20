@@ -1100,7 +1100,7 @@ class LivePositionStateMachine:
                     reason = "stop_loss"
                     filled_order = sl_order
                 elif hit_tp:
-                    exit_raw = float(tp_price)
+                    exit_raw = max(float(tp_price), float(bar.open))
                     reason = "take_profit"
                     filled_order = tp_order
             else:
@@ -1111,7 +1111,7 @@ class LivePositionStateMachine:
                     reason = "stop_loss"
                     filled_order = sl_order
                 elif hit_tp:
-                    exit_raw = float(tp_price)
+                    exit_raw = min(float(tp_price), float(bar.open))
                     reason = "take_profit"
                     filled_order = tp_order
             if reason is not None:
