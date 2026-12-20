@@ -150,6 +150,46 @@ class BacktestTests(unittest.TestCase):
             self.assertEqual(result.trades[0].exit_reason, "stop_loss")
             self.assertEqual(result.trades[0].exit_price, gap)
 
+    def test_take_profit_fills_at_favorable_gap_open(self):
+        from datetime import datetime, timedelta
+        from kestrel.data import Bar
+
+        long_bars = [
+            Bar(datetime(2024, 1, 1) + timedelta(days=i), o, h, low, c, 1)
+            for i, (o, h, low, c) in enumerate(
+                [(100, 100.5, 99.5, 100), (100, 101, 99.5, 101),
+                 (100, 102, 99, 102), (115, 116, 114, 115)]
+            )
+        ]
+        params = {
+            **DEFAULT_PARAMS,
+            "fast_ma": 1,
+            "slow_ma": 2,
+            "stop_loss_pct": 0.5,
+            "take_profit_pct": 0.05,
+            "allow_short": False,
+        }
+        result = run_backtest(
+            long_bars, params, {"fee_bps": 0, "slippage_bps": 0}
+        )
+        self.assertEqual(result.trades[0].exit_reason, "take_profit")
+        self.assertEqual(result.trades[0].exit_price, 115)
+
+        short_bars = [
+            Bar(datetime(2024, 1, 1) + timedelta(days=i), o, h, low, c, 1)
+            for i, (o, h, low, c) in enumerate(
+                [(100, 100.5, 99.5, 100), (100, 100.5, 99, 99),
+                 (100, 101, 99, 99), (85, 86, 84, 85)]
+            )
+        ]
+        params = {**params, "allow_short": True}
+        result = run_backtest(
+            short_bars, params, {"fee_bps": 0, "slippage_bps": 0}
+        )
+        self.assertEqual(result.trades[0].side, "short")
+        self.assertEqual(result.trades[0].exit_reason, "take_profit")
+        self.assertEqual(result.trades[0].exit_price, 85)
+
     def test_volatility_and_drag_metrics(self):
         # Masterclass takeaway: geometric compounding suffers volatility drag.
         res = run_backtest(self.bars, DEFAULT_PARAMS, COSTS, initial_capital=10000.0)

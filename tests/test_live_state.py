@@ -259,6 +259,19 @@ class ProtectiveOrderTests(unittest.TestCase):
             self.assertAlmostEqual(trades[0]["exit_price"], 111.10, places=6)
             self.assertGreater(trades[0]["pnl"], 0.0)
 
+    def test_take_profit_gap_fills_at_favorable_gap_open(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir, cfg, bars, now = self._enter(tmp)
+            # TP is 111.10 (entry 101, +10%); the bar opens at 115, above TP.
+            # Close at 99 so the post-exit signal is flat (no immediate re-entry).
+            bars2 = bars + [bar(3, 99.0, open_=115.0, high=116.0, low=98.0)]
+            machine = LivePositionStateMachine(state_dir, cfg)
+            res = machine.advance(bars2, now=now)
+            self.assertEqual(res["actions"], ["take_profit"])
+            trades = load_ledger(state_dir)
+            self.assertEqual(trades[0]["exit_reason"], "take_profit")
+            self.assertAlmostEqual(trades[0]["exit_price"], 115.0, places=6)
+
     def test_signal_flip_closes_and_opens_short_with_buy_protection(self):
         with tempfile.TemporaryDirectory() as tmp:
             state_dir, cfg = setup(tmp, params={"allow_short": True})

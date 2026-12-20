@@ -1,4 +1,5 @@
 .venv/
+.venv-cross/
 __pycache__/
 *.pyc
 state/
