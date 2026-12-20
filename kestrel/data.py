@@ -9,6 +9,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlencode
 
+from .http import get_json
+
 
 class DataError(Exception):
     """Base class for data freshness/integrity failures (fail closed)."""
@@ -319,8 +321,7 @@ def fetch_binance(
         )
         if end_ms is not None:
             url += f"&endTime={int(end_ms)}"
-        with urllib.request.urlopen(url, timeout=20) as resp:
-            raw = json.loads(resp.read().decode())
+        raw = get_json(url, timeout=20)
         if not raw:
             break
         for k in raw:
@@ -366,8 +367,7 @@ def fetch_coinbase(
         + urlencode({"granularity": int(granularity)})
     )
     req = urllib.request.Request(url, headers={"User-Agent": "kestrel/0.1"})
-    with urllib.request.urlopen(req, timeout=20) as resp:
-        raw = json.loads(resp.read().decode())
+    raw = get_json(req, timeout=20)
     rows = sorted(raw, key=lambda r: int(r[0]))
     if closed_only:
         now_naive = normalize_utc(now) if now is not None else utc_now_dt()
@@ -437,8 +437,7 @@ def fetch_hyperliquid(
         headers={"Content-Type": "application/json"},
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=20) as resp:
-        raw = json.loads(resp.read().decode())
+    raw = get_json(req, timeout=20)
     if isinstance(raw, dict):
         if raw.get("error"):
             raise RuntimeError(f"hyperliquid: {raw['error']}")
