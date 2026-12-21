@@ -7,6 +7,7 @@ import json
 import os
 import shutil
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -43,7 +44,11 @@ from .data import (
     split_indices,
 )
 from .drift import drift_report
-from .edge_model import freeze_edge_spec, walk_forward_edge_gate
+from .edge_model import (
+    freeze_edge_spec,
+    validate_edge_registration,
+    walk_forward_edge_gate,
+)
 from .execution import ExecutionError, build_engine, load_execution_state
 from .funding import (
     FUNDING_ARMS,
@@ -814,11 +819,23 @@ def cmd_edge_register(args) -> int:
     if (dest / "config.json").exists():
         print(f"{dest} is already registered; registrations are never overwritten")
         return 1
-    dest.mkdir(parents=True, exist_ok=True)
-    snapshot = dest / "bars.csv"
-    shutil.copyfile(args.data or champion["data_path"], snapshot)
-    bars = load_csv(snapshot)
-    spec = freeze_edge_spec(bars, champion["params"], args.horizon)
+    costs = {**champion["costs"], "min_edge_cost_multiple": float(args.multiple)}
+    # Fit and validate the exact snapshot before creating any challenger artifacts.
+    with tempfile.TemporaryDirectory(prefix="kestrel-edge-register-") as tmp:
+        candidate = Path(tmp) / "bars.csv"
+        shutil.copyfile(args.data or champion["data_path"], candidate)
+        bars = load_csv(candidate)
+        try:
+            spec = freeze_edge_spec(bars, champion["params"], args.horizon)
+            validate_edge_registration(
+                bars, champion["params"], spec, costs, funding_bps_per_day(champion)
+            )
+        except ValueError as exc:
+            print(f"edge-register refused: {exc}; no challenger registered")
+            return 1
+        dest.mkdir(parents=True, exist_ok=True)
+        snapshot = dest / "bars.csv"
+        shutil.copyfile(candidate, snapshot)
 
     cfg = copy.deepcopy(champion)
     cfg["data_path"] = _portable_data_path(snapshot)
@@ -832,11 +849,7 @@ def cmd_edge_register(args) -> int:
         cfg["execution"]["instruments"] = {
             symbol: {"tick_size": 0.01, "lot_size": 0.0001, "min_notional": 10.0}
         }
-    cfg["costs"] = {
-        **champion["costs"],
-        "min_edge_cost_multiple": float(args.multiple),
-        "edge_model": spec,
-    }
+    cfg["costs"] = {**costs, "edge_model": spec}
     save_config(dest, cfg)
 
     prereg = {
