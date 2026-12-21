@@ -56,6 +56,8 @@ DEFAULT_RISK = {
     "max_orders_per_day": 10,
     "max_drawdown_pct": 20.0,
     "failure_floor_pct": -15.0,
+    "cooldown_bars": 0,
+    "max_consecutive_losses": 0,
 }
 DEFAULT_SECURITY = {
     "api_key_source": "env",  # env | keychain; never inline in config
