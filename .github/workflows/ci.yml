@@ -42,3 +42,10 @@ jobs:
           .venv-cross/bin/python -m pip install --upgrade pip
           .venv-cross/bin/python -m pip install backtrader==1.9.78.123
           .venv-cross/bin/python -m unittest discover -s tests -p "test_backtest_parity.py" -v
+
+      - name: VCR exchange payload tests (vcrpy, optional dev dependency)
+        run: |
+          python -m venv .venv-vcr
+          .venv-vcr/bin/python -m pip install --upgrade pip
+          .venv-vcr/bin/python -m pip install "vcrpy>=7,<10" pyyaml
+          .venv-vcr/bin/python -m unittest discover -s tests -p "test_vcr.py" -v

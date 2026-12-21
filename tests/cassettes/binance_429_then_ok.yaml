@@ -1,0 +1,32 @@
+interactions:
+- request:
+    body: null
+    headers: {}
+    method: GET
+    uri: https://api.binance.com/api/v3/klines?symbol=BTCUSDT&interval=1d&limit=2
+  response:
+    body:
+      string: '{"code": -1003, "msg": "Too many requests."}'
+    headers:
+      Content-Type:
+      - application/json
+      Retry-After:
+      - '0'
+    status:
+      code: 429
+      message: Too Many Requests
+- request:
+    body: null
+    headers: {}
+    method: GET
+    uri: https://api.binance.com/api/v3/klines?symbol=BTCUSDT&interval=1d&limit=2
+  response:
+    body:
+      string: '[[1797724800000,"47076.65000000","47442.16000000","45738.00000000","46442.97000000","15087.48180000",1797811199999,"702064473.70341100",3139578,"7631.86767000","355225882.18821740","0"],[1797811200000,"46442.96000000","46472.66000000","44673.05000000","44797.45000000","12513.25921000",1797897599999,"568341214.00000000",2800000,"6200.00000000","280000000.00000000","0"]]'
+    headers:
+      Content-Type:
+      - application/json;charset=UTF-8
+    status:
+      code: 200
+      message: OK
+version: 1
