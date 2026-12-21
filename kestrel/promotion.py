@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
 
 from . import memory
 from .config import (
     ConfigError,
+    append_jsonl,
+    atomic_write_text,
     save_baseline,
     save_config,
     state_paths,
@@ -32,10 +33,7 @@ def load_promotion_intent(state_dir) -> dict | None:
 
 def _write_intent(state_dir, intent: dict) -> None:
     p = state_paths(state_dir)["promotion_intent"]
-    p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(intent, indent=2, sort_keys=True) + "\n")
-    tmp.replace(p)
+    atomic_write_text(p, json.dumps(intent, indent=2, sort_keys=True) + "\n")
 
 
 def append_history_once(state_dir, entry: dict, promotion_id: str | None = None) -> bool:
@@ -56,8 +54,7 @@ def append_history_once(state_dir, entry: dict, promotion_id: str | None = None)
                 continue
             if isinstance(existing, dict) and existing.get("promotion_id") == pid:
                 return False
-    with open(p, "a") as f:
-        f.write(json.dumps(entry) + "\n")
+    append_jsonl(p, entry)
     return True
 
 
@@ -82,9 +79,7 @@ def apply_promotion_intent(state_dir, intent: dict) -> dict:
     report_path = intent.get("report_path")
     report_content = intent.get("report_content")
     if report_path and report_content is not None:
-        path = Path(report_path)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(str(report_content))
+        atomic_write_text(report_path, str(report_content))
     history_entry = intent.get("history_entry")
     if isinstance(history_entry, dict):
         append_history_once(state_dir, history_entry, intent.get("id"))
