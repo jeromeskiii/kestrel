@@ -87,6 +87,7 @@ DEFAULT_DATA = {
     "gap_tolerance_bars": 0,
     "fetch_limit": 1000,
     "max_fetch_bars": 5000,
+    "base_url": None,
 }
 DEFAULT_EXECUTION = {
     "broker": "paper",

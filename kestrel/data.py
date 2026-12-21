@@ -303,6 +303,7 @@ def fetch_binance(
     *,
     closed_only: bool = True,
     now=None,
+    base_url: str | None = None,
 ) -> list[Bar]:
     """Fetch Binance klines, paginating past the 1000-per-request cap."""
     limit = int(limit)
@@ -316,7 +317,8 @@ def fetch_binance(
     while len(bars_by_ts) < limit:
         want = min(1000, limit - len(bars_by_ts))
         url = (
-            "https://api.binance.com/api/v3/klines"
+            (base_url or "https://api.binance.com").rstrip("/")
+            + "/api/v3/klines"
             f"?symbol={symbol.upper()}&interval={interval}&limit={want}"
         )
         if end_ms is not None:
@@ -360,10 +362,12 @@ def fetch_coinbase(
     *,
     closed_only: bool = True,
     now=None,
+    base_url: str | None = None,
 ) -> list[Bar]:
     """Public Coinbase Exchange candles (single page, ~350 bars max)."""
     url = (
-        f"https://api.exchange.coinbase.com/products/{product}/candles?"
+        (base_url or "https://api.exchange.coinbase.com").rstrip("/")
+        + f"/products/{product}/candles?"
         + urlencode({"granularity": int(granularity)})
     )
     req = urllib.request.Request(url, headers={"User-Agent": "kestrel/0.1"})
@@ -487,6 +491,7 @@ def fetch_ohlcv(
     closed_only: bool = True,
     now=None,
     source: str = "auto",
+    base_url: str | None = None,
 ) -> list[Bar]:
     """Fetch public OHLCV data: Binance/Coinbase fallback or Hyperliquid."""
     limit = int(limit)
@@ -496,7 +501,12 @@ def fetch_ohlcv(
     if source == "hyperliquid":
         return sorted(
             fetch_hyperliquid(
-                symbol, interval, limit, closed_only=closed_only, now=now
+                symbol,
+                interval,
+                limit,
+                closed_only=closed_only,
+                now=now,
+                base_url=base_url,
             ),
             key=lambda b: b.ts,
         )
@@ -504,7 +514,12 @@ def fetch_ohlcv(
     if source in ("auto", "binance"):
         try:
             bars = fetch_binance(
-                symbol, interval, limit, closed_only=closed_only, now=now
+                symbol,
+                interval,
+                limit,
+                closed_only=closed_only,
+                now=now,
+                base_url=base_url,
             )
             return sorted(bars, key=lambda b: b.ts)
         except Exception as exc:  # noqa: BLE001
@@ -523,6 +538,7 @@ def fetch_ohlcv(
             limit,
             closed_only=closed_only,
             now=now,
+            base_url=base_url,
         )
         if bars:
             return sorted(bars, key=lambda b: b.ts)
