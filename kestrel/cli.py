@@ -22,6 +22,7 @@ from .broker import BrokerError
 from .config import (
     ConfigError,
     LockError,
+    atomic_write_text,
     init_state,
     load_baseline,
     load_config,
@@ -897,7 +898,7 @@ def cmd_edge_register(args) -> int:
             ),
         },
     }
-    (dest / "PREREG.json").write_text(json.dumps(prereg, indent=2) + "\n")
+    atomic_write_text(dest / "PREREG.json", json.dumps(prereg, indent=2) + "\n")
     print(json.dumps(prereg, indent=2))
     return 0
 

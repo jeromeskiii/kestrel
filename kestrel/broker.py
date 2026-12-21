@@ -7,6 +7,8 @@ from datetime import datetime, timezone
 from decimal import Decimal, ROUND_DOWN, ROUND_HALF_UP, ROUND_UP
 from pathlib import Path
 
+from .config import atomic_write_text
+
 VALID_SIDES = ("buy", "sell")
 VALID_ORDER_TYPES = ("market", "limit", "stop_loss", "take_profit")
 OPEN_STATUSES = ("open", "partially_filled")
@@ -395,10 +397,9 @@ class PaperBroker(BrokerAdapter):
     def _save(self) -> None:
         if not self.state_path:
             return
-        self.state_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.state_path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(self._state, indent=2, sort_keys=True) + "\n")
-        tmp.replace(self.state_path)
+        atomic_write_text(
+            self.state_path, json.dumps(self._state, indent=2, sort_keys=True) + "\n"
+        )
 
     def get_instrument(self, symbol: str) -> InstrumentSpec:
         spec = self.instruments.get(symbol)

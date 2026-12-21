@@ -19,7 +19,7 @@ from .broker import (
     VALID_ORDER_TYPES,
     VALID_SIDES,
 )
-from .config import ConfigError, utc_now
+from .config import ConfigError, atomic_write_text, utc_now
 from .security import load_hyperliquid_credentials, redact
 
 MAINNET_API_URL = "https://api.hyperliquid.xyz"
@@ -194,10 +194,9 @@ class HyperliquidBroker(BrokerAdapter):
     def _save_state(self) -> None:
         if not self.state_path:
             return
-        self.state_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.state_path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(self._state, indent=2, sort_keys=True) + "\n")
-        tmp.replace(self.state_path)
+        atomic_write_text(
+            self.state_path, json.dumps(self._state, indent=2, sort_keys=True) + "\n"
+        )
 
     def _remember_order(
         self,

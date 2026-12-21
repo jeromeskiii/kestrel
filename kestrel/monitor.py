@@ -6,7 +6,7 @@ import time
 import urllib.request
 from datetime import timezone
 
-from .config import state_paths, utc_now
+from .config import append_jsonl, atomic_write_text, state_paths, utc_now
 from .data import (
     assess_freshness,
     find_gaps,
@@ -45,9 +45,7 @@ def emit_alert(
         "details": _sanitize_details(details or {}),
     }
     p = state_paths(state_dir)["alerts"]
-    p.parent.mkdir(parents=True, exist_ok=True)
-    with open(p, "a") as f:
-        f.write(json.dumps(entry, sort_keys=True) + "\n")
+    append_jsonl(p, entry)
     ops = ops_cfg(cfg)
     url = ops.get("alert_webhook_url")
     if url:
@@ -286,8 +284,5 @@ def run_monitor(state_dir, cfg: dict, *, now=None) -> dict:
         "alerts_count": len(load_alerts(state_dir)),
     }
     p = state_paths(state_dir)["monitor"]
-    p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")
-    tmp.replace(p)
+    atomic_write_text(p, json.dumps(report, indent=2, sort_keys=True) + "\n")
     return report

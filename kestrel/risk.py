@@ -4,7 +4,7 @@ import json
 from datetime import datetime
 
 from .account import account_summary, load_account
-from .config import DEFAULT_RISK, state_paths, utc_now
+from .config import DEFAULT_RISK, atomic_write_text, state_paths, utc_now
 from .data import _parse_ts as parse_timestamp, normalize_utc, utc_now_dt
 from .monitor import emit_alert
 
@@ -250,10 +250,7 @@ def advance_protection_bars(
 
 def _save_risk_state(state_dir, state: dict) -> None:
     p = state_paths(state_dir)["risk"]
-    p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n")
-    tmp.replace(p)
+    atomic_write_text(p, json.dumps(state, indent=2, sort_keys=True) + "\n")
 
 
 def manual_halt_info(state_dir) -> dict | None:
@@ -280,11 +277,8 @@ def manual_halt_info(state_dir) -> dict | None:
 
 def set_manual_halt(state_dir, reason: str = "manual halt") -> dict:
     p = state_paths(state_dir)["halt"]
-    p.parent.mkdir(parents=True, exist_ok=True)
     info = {"halted": True, "reason": str(reason), "at": utc_now()}
-    tmp = p.with_suffix(".tmp")
-    tmp.write_text(json.dumps(info, indent=2) + "\n")
-    tmp.replace(p)
+    atomic_write_text(p, json.dumps(info, indent=2) + "\n")
     info["path"] = str(p)
     return info
 
