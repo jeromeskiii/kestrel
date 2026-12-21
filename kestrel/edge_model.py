@@ -8,9 +8,11 @@ cost gate compares with round-trip cost.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 from .backtest import run_backtest, sma
+from .cost_engine import round_trip_cost_pct
 from .data import split_indices
 
 MIN_SAMPLES = 30
@@ -183,6 +185,42 @@ def walk_forward_edge_gate(
             "avg_net_bps": round(net / trades, 2) if trades else 0.0,
         }
     return {"horizon": int(horizon), "folds": folds, "pooled": pooled}
+
+
+def validate_edge_registration(
+    bars, params: dict, spec: dict, costs: dict, funding_bps_per_day: float = 0.0
+) -> None:
+    """Refuse non-increasing models or gates requiring extrapolation beyond fitted gaps.
+
+    This is an operational viability check, not evidence of profitable trading.
+    A positive slope alone is insufficient: the gate must be reachable somewhere
+    in the observed fitting range, using the same one-day costs as live entries.
+    """
+    intercept, slope = float(spec["intercept"]), float(spec["slope"])
+    multiple = float(costs.get("min_edge_cost_multiple", 0.0))
+    if not all(math.isfinite(v) for v in (intercept, slope, multiple)):
+        raise ValueError("edge coefficients and cost multiple must be finite")
+    if slope <= 0.0:
+        raise ValueError(f"edge model slope must be positive, got {slope:g}")
+    if multiple < 0.0:
+        raise ValueError("cost multiple must be nonnegative")
+    threshold = multiple * round_trip_cost_pct(costs, funding_bps_per_day)
+    if not math.isfinite(threshold) or threshold < 0.0:
+        raise ValueError("cost-gate threshold must be finite and nonnegative")
+    gaps, _ = gap_forward_pairs(
+        bars, int(params["fast_ma"]), int(params["slow_ma"]),
+        int(spec["horizon"]), 0, len(bars),
+    )
+    if not gaps:
+        raise ValueError("no fitted gaps available to check cost-gate viability")
+    best_edge = intercept + slope * max(gaps)
+    if not math.isfinite(best_edge):
+        raise ValueError("predicted edge must be finite")
+    if multiple > 0.0 and best_edge < threshold:
+        raise ValueError(
+            f"cost gate unreachable within fitted gap range: maximum predicted edge "
+            f"{best_edge * 1e4:.2f} bps < threshold {threshold * 1e4:.2f} bps"
+        )
 
 
 def freeze_edge_spec(bars, params: dict, horizon: int) -> dict:
