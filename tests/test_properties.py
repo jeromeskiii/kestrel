@@ -17,8 +17,33 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 try:
     from hypothesis import HealthCheck, given, settings
     from hypothesis import strategies as st
+
+    HAS_HYPOTHESIS = True
 except ImportError:  # pragma: no cover - optional dependency
-    st = None
+    HAS_HYPOTHESIS = False
+
+    class _MissingHypothesisStrategy:
+        """No-op stand-in so module-level decorators still evaluate on import."""
+
+        def __getattr__(self, name):
+            return lambda *a, **kw: None
+
+        def composite(self, fn):
+            return lambda *a, **kw: None
+
+    st = _MissingHypothesisStrategy()
+
+    def given(*args, **kwargs):
+        def decorator(fn):
+            return fn
+
+        return decorator
+
+    def settings(*args, **kwargs):
+        def decorator(fn):
+            return fn
+
+        return decorator
 
 from kestrel.backtest import run_backtest, sma  # noqa: E402
 from kestrel.cost_engine import (  # noqa: E402
@@ -34,7 +59,7 @@ from kestrel.risk import (  # noqa: E402
 )
 
 skip_without_hypothesis = unittest.skipUnless(
-    st is not None, "hypothesis not installed (optional dev dependency)"
+    HAS_HYPOTHESIS, "hypothesis not installed (optional dev dependency)"
 )
 
 START = datetime(2024, 1, 1)
@@ -43,7 +68,7 @@ EPS = 1e-6
 # Scale example counts for deeper local hunts: KESTREL_HYPOTHESIS_SCALE=10.
 SCALE = max(1, int(os.environ.get("KESTREL_HYPOTHESIS_SCALE", "1")))
 
-if st is not None:
+if HAS_HYPOTHESIS:
     BACKTEST_SETTINGS = settings(
         max_examples=150 * SCALE,
         deadline=None,
@@ -91,6 +116,17 @@ if st is not None:
         }
     )
     funding_rates = st.floats(-20.0, 50.0)
+else:
+    def _identity(fn):
+        return fn
+
+    def _noop_strategy(*a, **kw):
+        return None
+
+    BACKTEST_SETTINGS = RISK_SETTINGS = PURE_SETTINGS = _identity
+    bar_series = strategy_params = _noop_strategy
+    cost_models = None
+    funding_rates = None
 
 
 def _rel(value: float) -> float:
