@@ -8,6 +8,7 @@ import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+from http import client as http_client
 from urllib.parse import urlsplit
 
 
@@ -71,7 +72,15 @@ def get_json(request, *, timeout=20, attempts=4, max_backoff=8.0):
             retry_after = _retry_after(exc.headers)
             exc.close()
             failure = exc
-        except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
+        except (
+            urllib.error.URLError,
+            TimeoutError,
+            ConnectionError,
+            http_client.HTTPException,
+            json.JSONDecodeError,
+        ) as exc:
+            # Resets, hangs, truncated status lines/bodies, and unparsable
+            # payloads are all worth one more bounded attempt.
             error_type = TransientError
             retry_after = 0.0
             failure = exc

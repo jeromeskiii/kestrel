@@ -41,7 +41,7 @@ def _save_data_status(state_dir, report: dict) -> None:
     tmp.replace(p)
 
 
-def _default_fetch(source: str):
+def _default_fetch(source: str, base_url: str | None = None):
     def _fetch(symbol, interval, limit, *, closed_only, now):
         return data_mod.fetch_ohlcv(
             symbol,
@@ -50,6 +50,7 @@ def _default_fetch(source: str):
             closed_only=closed_only,
             now=now,
             source=source,
+            base_url=base_url,
         )
 
     return _fetch
@@ -112,7 +113,7 @@ def refresh_market_data(
                 details={"source": source, "error": msg},
             )
             raise DataError(msg)
-        fetch_fn = _default_fetch(source)
+        fetch_fn = _default_fetch(source, data_cfg.get("base_url"))
 
     data_path = Path(cfg["data_path"])
     try:

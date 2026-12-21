@@ -79,11 +79,13 @@ class FakeResponse:
 def binance_kline(open_dt: datetime, close_price: float = 100.0, interval_sec: int = 86400) -> list:
     open_ms = int(open_dt.replace(tzinfo=timezone.utc).timestamp() * 1000)
     close_ms = open_ms + interval_sec * 1000 - 1
+    high = max(100.0, close_price) + 1.0
+    low = max(0.01, min(100.0, close_price) - 1.0)
     return [
         open_ms,
         "100",
-        "101",
-        "99",
+        str(high),
+        str(low),
         str(close_price),
         "10",
         close_ms,
