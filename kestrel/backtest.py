@@ -202,10 +202,11 @@ def _compute_metrics(equity_curve, trades, initial_capital, ppy) -> dict:
         wins = [t.pnl for t in trades if t.pnl > 0]
         losses = [t.pnl for t in trades if t.pnl <= 0]
         metrics["win_rate_pct"] = round(len(wins) / len(trades) * 100.0, 1)
-        if losses:
-            metrics["profit_factor"] = round(sum(wins) / abs(sum(losses)), 3)
+        gross_loss = abs(sum(losses))
+        if gross_loss > 0:
+            metrics["profit_factor"] = round(sum(wins) / gross_loss, 3)
         elif wins:
-            metrics["profit_factor"] = None  # no losses
+            metrics["profit_factor"] = None  # no losses (zero-pnl trades don't count)
         metrics["avg_trade_pnl"] = round(sum(t.pnl for t in trades) / len(trades), 2)
     metrics.update(cost_summary(trades))
     return metrics
