@@ -42,3 +42,28 @@ jobs:
           .venv-cross/bin/python -m pip install --upgrade pip
           .venv-cross/bin/python -m pip install backtrader==1.9.78.123
           .venv-cross/bin/python -m unittest discover -s tests -p "test_backtest_parity.py" -v
+
+  faults:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+
+      - name: Install toxiproxy
+        run: |
+          curl -sSL -o /usr/local/bin/toxiproxy-server \
+            https://github.com/Shopify/toxiproxy/releases/download/v2.12.0/toxiproxy-server-linux-amd64
+          chmod +x /usr/local/bin/toxiproxy-server
+
+      - name: Fault-injection tests
+        run: python -m unittest discover -s tests -p "test_faults.py" -v
