@@ -73,6 +73,8 @@ DEFAULT_SECURITY = {
 DEFAULT_OPS = {
     "alert_webhook_url": None,
     "alert_webhook_timeout_seconds": 3.0,
+    "alert_webhook_headers": {},
+    "alert_webhook_api_key_env": "DD_API_KEY",
     "lock_stuck_seconds": 600.0,
     "require_launch_limits": True,
     "max_launch_capital": 250.0,

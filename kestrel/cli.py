@@ -971,6 +971,62 @@ def cmd_monitor(args) -> int:
     return 0 if report["ok"] else 1
 
 
+def cmd_carry_register(args) -> int:
+    from .carry import register_carry
+
+    try:
+        prereg = register_carry(
+            args.state,
+            args.challenger,
+            name=args.name,
+            arm=args.arm,
+            funding_csv=args.funding,
+            lookback=args.lookback,
+            funding_multiple=args.funding_multiple,
+            start_date=args.start_date,
+        )
+    except ValueError as exc:
+        print(f"carry-register refused: {exc}")
+        return 1
+    print(
+        f"carry challenger registered: {args.challenger} "
+        f"arm={prereg['arm']} start={prereg['forward_start_date']}"
+    )
+    return 0
+
+
+def cmd_carry(args) -> int:
+    from .carry import (
+        advance_carry,
+        carry_verdict,
+        load_carry_rows,
+        summarize_carry,
+    )
+
+    with state_lock(args.state):
+        step = advance_carry(args.state)
+    rows = load_carry_rows(args.state)
+    summary = summarize_carry(rows)
+    verdict = carry_verdict(summary)
+    report = {
+        "state": args.state,
+        "appended": step["appended"],
+        **summary,
+        **verdict,
+    }
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        print(
+            f"carry: days={summary['days']} mean={summary['mean_net_bps']:.4f} bps/day "
+            f"t={summary['t']:.2f} cum={summary['cum_net_bps']:.2f} bps "
+            f"ann={summary['ann_pct']:.2f}% (on notional)"
+        )
+        print(f"  cost-stress 2x mean={summary['cost_stress_mean_bps']:.4f} bps/day")
+        print(f"  verdict: {verdict['verdict']} - {verdict['reason']}")
+    return 0
+
+
 def cmd_alerts(args) -> int:
     alerts = load_alerts(args.state, limit=args.limit)
     if args.json:
@@ -1477,6 +1533,11 @@ def _one_cycle_locked(
     )
     rev = run_review(state_dir, use_llm=use_llm, under_lock=True)
     print(f"review #{rev['review_no']}: {rev['decision']} -> {rev['report']}")
+    mon = run_monitor(state_dir, cfg, now=now)
+    print(
+        f"monitor: ok={mon['ok']} alerts={mon['alerts_count']} "
+        f"checks={','.join(c.get('name','?') for c in mon.get('checks', []))}"
+    )
 
 
 def cmd_run(args) -> int:
@@ -1722,6 +1783,27 @@ def build_parser() -> argparse.ArgumentParser:
     _add_state(p)
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_monitor)
+
+    p = sub.add_parser(
+        "carry-register",
+        help="freeze a delta-neutral funding-carry paper challenger + PREREG.json",
+    )
+    _add_state(p)
+    p.add_argument("--challenger", default="state-carry")
+    p.add_argument("--name", default="carry-dn")
+    p.add_argument("--arm", default="dn_always")
+    p.add_argument("--funding", help="daily funding CSV (default data/funding_<symbol>.csv)")
+    p.add_argument("--lookback", type=int, default=7)
+    p.add_argument("--funding-multiple", type=float, default=1.0)
+    p.add_argument("--start-date", help="first tracked funding day (default: last day in CSV)")
+    p.set_defaults(func=cmd_carry_register)
+
+    p = sub.add_parser(
+        "carry", help="advance + report the funding-carry paper challenger"
+    )
+    _add_state(p)
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_carry)
 
     p = sub.add_parser("alerts", help="show persisted alerts")
     _add_state(p)
