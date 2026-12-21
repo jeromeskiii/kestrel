@@ -1,16 +1,25 @@
 from __future__ import annotations
 
+import io
 import sys
 import unittest
+from contextlib import redirect_stdout
 from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from kestrel.backtest import run_backtest  # noqa: E402
 from kestrel.data import Bar, generate_synthetic  # noqa: E402
-from kestrel.edge_model import EdgeModel, fit_edge_model, walk_forward_edge_gate  # noqa: E402
+from kestrel.edge_model import (  # noqa: E402
+    EdgeModel,
+    fit_edge_model,
+    gap_forward_pairs,
+    validate_edge_registration,
+    walk_forward_edge_gate,
+)
 
 PARAMS = {
     "fast_ma": 10,
@@ -121,7 +130,110 @@ class FrozenSpecTests(unittest.TestCase):
         self.assertEqual(spec["samples"], fit_edge_model(bars, 10, 30, 20, 0, 400).samples)
 
 
+class RegistrationViabilityTests(unittest.TestCase):
+    def setUp(self):
+        self.bars = synthetic(400)
+        self.spec = {"intercept": 0.0, "slope": 1.0, "horizon": 20}
+        self.costs = {**COSTS, "min_edge_cost_multiple": 2.0}
+        gaps, _ = gap_forward_pairs(self.bars, 10, 30, 20, 0, 400)
+        self.max_gap = max(gaps)
+
+    def validate(self, **overrides):
+        return validate_edge_registration(
+            self.bars, PARAMS, {**self.spec, **overrides}, self.costs
+        )
+
+    def test_nonpositive_slope_rejected_even_with_high_intercept(self):
+        for slope in (-0.00202, 0.0):
+            with self.subTest(slope=slope), self.assertRaisesRegex(ValueError, "slope"):
+                self.validate(slope=slope, intercept=1.0)
+
+    def test_positive_slope_below_gate_across_fit_range_rejected(self):
+        with self.assertRaisesRegex(ValueError, "unreachable within fitted gap range"):
+            self.validate(intercept=-1.0, slope=0.001)
+
+    def test_threshold_equality_passes_and_below_fails(self):
+        from kestrel.cost_engine import round_trip_cost_pct
+
+        threshold = 2.0 * round_trip_cost_pct(self.costs)
+        self.validate(slope=threshold / self.max_gap)
+        with self.assertRaisesRegex(ValueError, "unreachable"):
+            self.validate(slope=(threshold - 1e-6) / self.max_gap)
+
+    def test_funding_uses_one_day_and_never_credits_income(self):
+        # Exactly 140 bps clears 2x(70 bps) but not 2x(70+3 bps).
+        spec = {**self.spec, "intercept": 0.014, "slope": 1e-9}
+        validate_edge_registration(self.bars, PARAMS, spec, self.costs, -3.0)
+        with self.assertRaisesRegex(ValueError, "146.00 bps"):
+            validate_edge_registration(self.bars, PARAMS, spec, self.costs, 3.0)
+
+    def test_nonfinite_coefficients_rejected(self):
+        for key in ("intercept", "slope"):
+            for value in (float("nan"), float("inf"), float("-inf")):
+                with self.subTest(key=key, value=value):
+                    with self.assertRaisesRegex(ValueError, "finite"):
+                        self.validate(**{key: value})
+
+    def test_invalid_multiple_rejected(self):
+        for multiple in (-1.0, float("nan"), float("inf")):
+            with self.subTest(multiple=multiple), self.assertRaises(ValueError):
+                validate_edge_registration(
+                    self.bars, PARAMS, self.spec,
+                    {**self.costs, "min_edge_cost_multiple": multiple},
+                )
+
+    def test_viable_model_and_gate_off_still_allowed(self):
+        self.validate()
+        validate_edge_registration(
+            self.bars, PARAMS, {**self.spec, "intercept": -1.0}, COSTS
+        )
+
+
 class RegisterChallengerTests(unittest.TestCase):
+    def test_refusal_leaves_no_artifacts_and_allows_a_corrected_retry(self):
+        import argparse
+        import tempfile
+
+        from kestrel.cli import cmd_edge_register
+        from kestrel.config import init_state
+        from kestrel.data import save_bars_csv
+        from kestrel.edge_model import freeze_edge_spec
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data = root / "bars.csv"
+            bars = synthetic(400)
+            save_bars_csv(bars, data)
+            champion = root / "state"
+            cfg = init_state(champion, data)
+            before = (champion / "config.json").read_bytes()
+            dest = root / "nested" / "challenger"
+            args = argparse.Namespace(
+                state=str(champion), challenger=str(dest), data=None,
+                horizon=20, multiple=2.0, name="guard-test", symbol=None,
+            )
+            fitted = freeze_edge_spec(bars, cfg["params"], 20)
+            bad_models = [
+                {"intercept": 0.00428375081609327, "slope": -0.0020199529801280176},
+                {"intercept": 1.0, "slope": 0.0},
+                {"intercept": -1.0, "slope": 0.001},
+                {"slope": float("nan")},
+            ]
+            for bad in bad_models:
+                with self.subTest(model=bad):
+                    with patch("kestrel.cli.freeze_edge_spec", return_value={**fitted, **bad}):
+                        output = io.StringIO()
+                        with redirect_stdout(output):
+                            self.assertEqual(cmd_edge_register(args), 1)
+                    self.assertIn("edge-register refused:", output.getvalue())
+                    self.assertFalse(dest.parent.exists())
+                    self.assertEqual((champion / "config.json").read_bytes(), before)
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(cmd_edge_register(args), 0)
+            self.assertEqual((dest / "bars.csv").read_bytes(), data.read_bytes())
+            self.assertTrue((dest / "PREREG.json").exists())
+            self.assertEqual((champion / "config.json").read_bytes(), before)
+
     def test_register_writes_paper_challenger_and_never_touches_champion(self):
         import argparse
         import json
