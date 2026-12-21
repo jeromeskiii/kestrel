@@ -15,6 +15,7 @@ from .backtest import (
 from .config import (
     DEFAULT_COSTS,
     DEFAULT_PARAMS,
+    atomic_write_text,
     state_paths,
     utc_now,
 )
@@ -127,10 +128,7 @@ def load_live_state(state_dir) -> dict | None:
 
 def save_live_state(state_dir, state: dict) -> None:
     p = state_paths(state_dir)["live_state"]
-    p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n")
-    tmp.replace(p)
+    atomic_write_text(p, json.dumps(state, indent=2, sort_keys=True) + "\n")
 
 
 def live_state_summary(state_dir) -> dict | None:

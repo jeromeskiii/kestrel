@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 
 from . import data as data_mod
-from .config import state_paths, utc_now
+from .config import atomic_write_text, state_paths, utc_now
 from .monitor import emit_alert
 from .data import (
     DataError,
@@ -35,10 +35,7 @@ def load_data_status(state_dir) -> dict | None:
 
 def _save_data_status(state_dir, report: dict) -> None:
     p = state_paths(state_dir)["data_status"]
-    p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")
-    tmp.replace(p)
+    atomic_write_text(p, json.dumps(report, indent=2, sort_keys=True) + "\n")
 
 
 def _default_fetch(source: str, base_url: str | None = None):

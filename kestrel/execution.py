@@ -18,7 +18,7 @@ from .broker import (
     Position,
     TransientBrokerError,
 )
-from .config import ConfigError, state_paths, utc_now
+from .config import ConfigError, atomic_write_text, state_paths, utc_now
 from .monitor import emit_alert
 from .security import validate_key_safety
 from .risk import (
@@ -69,10 +69,7 @@ def load_execution_state(state_dir) -> dict:
 
 def save_execution_state(state_dir, state: dict) -> None:
     p = state_paths(state_dir)["execution"]
-    p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n")
-    tmp.replace(p)
+    atomic_write_text(p, json.dumps(state, indent=2, sort_keys=True) + "\n")
 
 
 def build_instruments(cfg: dict) -> dict[str, InstrumentSpec]:

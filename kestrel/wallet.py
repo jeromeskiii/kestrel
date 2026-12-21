@@ -32,6 +32,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from xml.sax.saxutils import escape as _xml_escape
 
+from .config import atomic_write_bytes, atomic_write_text
+
 MAINNET_API_URL = "https://api.hyperliquid.xyz"
 TESTNET_API_URL = "https://api.hyperliquid-testnet.xyz"
 BINANCE_VISION_KLINES = "https://data.binance.vision/data/spot/daily/klines"
@@ -237,11 +239,10 @@ def _cache_read(path: Path):
 
 
 def _cache_write(path: Path, data) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    with gzip.open(tmp, "wt", encoding="utf-8") as fh:
+    buf = io.BytesIO()
+    with gzip.open(buf, "wt", encoding="utf-8") as fh:
         json.dump(data, fh, separators=(",", ":"))
-    tmp.replace(path)
+    atomic_write_bytes(path, buf.getvalue())
 
 
 def _http_json(url: str, body: dict, timeout: float = 40.0, retries: int = 5):
@@ -2284,8 +2285,7 @@ def render_charts_svg(path: Path, metrics: dict) -> None:
     else:
         parts.append(f'<text x="{px + 20}" y="{py + 110}" fill="{label_color}">no coin data</text>')
     parts.append("</svg>")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("\n".join(parts), encoding="utf-8")
+    atomic_write_text(path, "\n".join(parts))
 
 
 # --------------------------------------------------------------------------- orchestration
@@ -2402,10 +2402,10 @@ def analyze_wallet(
     report_path = out_path / "report.md"
     metrics_path = out_path / "metrics.json"
     chart_path = out_path / "charts.svg"
-    report_path.write_text(report_md, encoding="utf-8")
+    atomic_write_text(report_path, report_md)
     metrics_out = dict(metrics)
     metrics_out["_daily"] = daily
-    metrics_path.write_text(json.dumps(metrics_out, indent=2, default=str), encoding="utf-8")
+    atomic_write_text(metrics_path, json.dumps(metrics_out, indent=2, default=str))
     render_charts_svg(chart_path, metrics_out)
     return {
         "report": report_md,

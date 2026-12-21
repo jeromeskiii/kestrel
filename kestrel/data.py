@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import csv
+import io
 import json
 import math
 import random
@@ -10,6 +11,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlencode
 
+from .config import atomic_write_text
 from .http import get_json
 
 
@@ -278,24 +280,22 @@ def generate_synthetic(n_bars: int = 2600, seed: int = 42, start: datetime | Non
 
 def save_bars_csv(bars: list[Bar], path) -> None:
     path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    with open(tmp, "w", newline="") as f:
-        w = csv.writer(f)
-        w.writerow(["timestamp", "open", "high", "low", "close", "volume"])
-        for b in bars:
-            ts = normalize_utc(b.ts)
-            w.writerow(
-                [
-                    ts.strftime("%Y-%m-%d %H:%M:%S"),
-                    b.open,
-                    b.high,
-                    b.low,
-                    b.close,
-                    b.volume,
-                ]
-            )
-    tmp.replace(path)
+    buf = io.StringIO(newline="")
+    w = csv.writer(buf)
+    w.writerow(["timestamp", "open", "high", "low", "close", "volume"])
+    for b in bars:
+        ts = normalize_utc(b.ts)
+        w.writerow(
+            [
+                ts.strftime("%Y-%m-%d %H:%M:%S"),
+                b.open,
+                b.high,
+                b.low,
+                b.close,
+                b.volume,
+            ]
+        )
+    atomic_write_text(path, buf.getvalue())
 
 
 def _parse_ts(raw: str) -> datetime:

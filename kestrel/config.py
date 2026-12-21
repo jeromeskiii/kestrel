@@ -237,6 +237,26 @@ def _fsync_dir(path: Path) -> None:
         os.close(fd)
 
 
+def atomic_write_bytes(path: Path | str, data: bytes) -> None:
+    """Write bytes atomically via temp file + fsync + replace + dir fsync."""
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=p.parent, prefix=f".{p.name}.", suffix=".tmp"
+    )
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, p)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+    _fsync_dir(p.parent)
+
+
 def atomic_write_text(path: Path | str, text: str) -> None:
     """Write text atomically via temp file + fsync + replace + dir fsync."""
     p = Path(path)
@@ -257,12 +277,12 @@ def atomic_write_text(path: Path | str, text: str) -> None:
     _fsync_dir(p.parent)
 
 
-def append_jsonl(path: Path | str, entry: dict) -> None:
-    """Durably append one JSON line, starting on a fresh line after torn writes."""
+def append_text(path: Path | str, text: str) -> None:
+    """Durably append text, starting on a fresh line after torn writes."""
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
     existed = p.exists()
-    payload = (json.dumps(entry) + "\n").encode("utf-8")
+    payload = text.encode("utf-8")
     if existed and p.stat().st_size > 0:
         with open(p, "rb") as rf:
             rf.seek(-1, os.SEEK_END)
@@ -272,8 +292,12 @@ def append_jsonl(path: Path | str, entry: dict) -> None:
         f.write(payload)
         f.flush()
         os.fsync(f.fileno())
-    if not existed:
-        _fsync_dir(p.parent)
+    _fsync_dir(p.parent)
+
+
+def append_jsonl(path: Path | str, entry: dict) -> None:
+    """Durably append one JSON line, starting on a fresh line after torn writes."""
+    append_text(path, json.dumps(entry) + "\n")
 
 
 def save_config(state_dir, cfg: dict) -> None:

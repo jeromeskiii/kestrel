@@ -13,6 +13,7 @@ Tests whether perpetual funding payments alone pay for trading costs:
 from __future__ import annotations
 
 import csv
+import io
 import json
 import math
 import time
@@ -21,6 +22,7 @@ from collections.abc import Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 
+from .config import atomic_write_text
 from .data import Bar
 from .http import get_json
 from .research import moving_block_bootstrap, naive_t_stat
@@ -123,12 +125,12 @@ def aggregate_daily_funding(rows: Sequence[dict]) -> dict[str, float]:
 
 def write_daily_funding(daily: dict[str, float], path) -> None:
     p = Path(path)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    with p.open("w", newline="") as fh:
-        writer = csv.writer(fh)
-        writer.writerow(["date", "funding_bps"])
-        for day in sorted(daily):
-            writer.writerow([day, f"{float(daily[day]):.6f}"])
+    buf = io.StringIO(newline="")
+    writer = csv.writer(buf)
+    writer.writerow(["date", "funding_bps"])
+    for day in sorted(daily):
+        writer.writerow([day, f"{float(daily[day]):.6f}"])
+    atomic_write_text(p, buf.getvalue())
 
 
 def load_daily_funding(path) -> dict[str, float]:

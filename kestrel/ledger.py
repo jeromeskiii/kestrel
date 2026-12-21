@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import csv
+import io
 from datetime import datetime, timedelta
 
-from .config import state_paths, utc_now
+from .config import append_text, state_paths, utc_now
 
 FIELDS = [
     "run_id",
@@ -75,26 +76,27 @@ def append_trades(state_dir, trades, run_id: str | None = None) -> int:
     run_id = run_id or utc_now()
     new_file = not p.exists()
     logged = utc_now()
-    with open(p, "a", newline="") as f:
-        w = csv.DictWriter(f, fieldnames=FIELDS)
-        if new_file:
-            w.writeheader()
-        for tr in new_trades:
-            w.writerow(
-                {
-                    "run_id": run_id,
-                    "logged_at": logged,
-                    "entry_time": tr.entry_time,
-                    "exit_time": tr.exit_time,
-                    "side": tr.side,
-                    "entry_price": f"{tr.entry_price:.6f}",
-                    "exit_price": f"{tr.exit_price:.6f}",
-                    "units": f"{tr.units:.6f}",
-                    "pnl": f"{tr.pnl:.4f}",
-                    "fees": f"{tr.fees:.4f}",
-                    "exit_reason": tr.exit_reason,
-                }
-            )
+    buf = io.StringIO(newline="")
+    w = csv.DictWriter(buf, fieldnames=FIELDS)
+    if new_file:
+        w.writeheader()
+    for tr in new_trades:
+        w.writerow(
+            {
+                "run_id": run_id,
+                "logged_at": logged,
+                "entry_time": tr.entry_time,
+                "exit_time": tr.exit_time,
+                "side": tr.side,
+                "entry_price": f"{tr.entry_price:.6f}",
+                "exit_price": f"{tr.exit_price:.6f}",
+                "units": f"{tr.units:.6f}",
+                "pnl": f"{tr.pnl:.4f}",
+                "fees": f"{tr.fees:.4f}",
+                "exit_reason": tr.exit_reason,
+            }
+        )
+    append_text(p, buf.getvalue())
     return len(new_trades)
 
 

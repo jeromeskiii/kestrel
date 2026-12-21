@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import csv
 import hashlib
+import io
 import json
 import math
 from datetime import timedelta
 
-from .config import save_config, state_paths, utc_now
+from .config import append_text, atomic_write_text, save_config, state_paths, utc_now
 from .data import _parse_ts as parse_timestamp, utc_now_dt
 
 FILL_FIELDS = [
@@ -131,10 +132,7 @@ def load_account(state_dir) -> dict | None:
 
 def _save_account(state_dir, account: dict) -> None:
     p = state_paths(state_dir)["account"]
-    p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(account, indent=2, sort_keys=True) + "\n")
-    tmp.replace(p)
+    atomic_write_text(p, json.dumps(account, indent=2, sort_keys=True) + "\n")
 
 
 def _sorted_fills(fills: list[dict]) -> list[dict]:
@@ -364,23 +362,23 @@ def _append_fill_rows(state_dir, rows: list[dict]) -> None:
     if not rows:
         return
     p = state_paths(state_dir)["fills"]
-    p.parent.mkdir(parents=True, exist_ok=True)
     new_file = not p.exists()
-    with open(p, "a", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=FILL_FIELDS)
-        if new_file:
-            writer.writeheader()
-        for row in rows:
-            writer.writerow(
-                {
-                    k: (
-                        ("true" if row.get(k) else "false")
-                        if k == "reduce_only"
-                        else ("" if row.get(k) is None else row.get(k))
-                    )
-                    for k in FILL_FIELDS
-                }
-            )
+    buf = io.StringIO(newline="")
+    writer = csv.DictWriter(buf, fieldnames=FILL_FIELDS)
+    if new_file:
+        writer.writeheader()
+    for row in rows:
+        writer.writerow(
+            {
+                k: (
+                    ("true" if row.get(k) else "false")
+                    if k == "reduce_only"
+                    else ("" if row.get(k) is None else row.get(k))
+                )
+                for k in FILL_FIELDS
+            }
+        )
+    append_text(p, buf.getvalue())
 
 
 def record_fills(
