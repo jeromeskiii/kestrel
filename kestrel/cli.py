@@ -1477,6 +1477,11 @@ def _one_cycle_locked(
     )
     rev = run_review(state_dir, use_llm=use_llm, under_lock=True)
     print(f"review #{rev['review_no']}: {rev['decision']} -> {rev['report']}")
+    mon = run_monitor(state_dir, cfg, now=now)
+    print(
+        f"monitor: ok={mon['ok']} alerts={mon['alerts_count']} "
+        f"checks={','.join(c.get('name','?') for c in mon.get('checks', []))}"
+    )
 
 
 def cmd_run(args) -> int:

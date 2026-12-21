@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import time
+import urllib.parse
 import urllib.request
 from datetime import timezone
 
@@ -25,6 +26,58 @@ def _sanitize_details(value):
     if isinstance(value, (str, int, float, bool)) or value is None:
         return value
     return str(value)
+
+
+def _is_datadog_url(url: str) -> bool:
+    host = urllib.parse.urlparse(url).netloc.lower()
+    return "datadoghq" in host or "datadog" in host
+
+
+_DD_ALERT_TYPE = {
+    "info": "info",
+    "warning": "warning",
+    "error": "error",
+    "critical": "error",
+}
+
+
+def _webhook_payload(url: str, entry: dict) -> dict:
+    """Build the POST body: Datadog Events v2 shape for Datadog, raw entry otherwise."""
+    if not _is_datadog_url(url):
+        return entry
+    details = entry.get("details") or {}
+    text_parts = [entry["message"]]
+    if details:
+        text_parts.append(json.dumps(details, sort_keys=True, default=str))
+    return {
+        "data": {
+            "attributes": {
+                "title": f"kestrel {entry['type']}",
+                "text": "\n".join(text_parts),
+                "alert_type": _DD_ALERT_TYPE.get(entry.get("severity"), "warning"),
+                "source_type_name": "kestrel",
+                "tags": [
+                    "service:kestrel",
+                    f"alert_type:{entry['type']}",
+                    f"severity:{entry.get('severity')}",
+                ],
+            }
+        }
+    }
+
+
+def _webhook_headers(url: str, ops: dict) -> dict:
+    headers = {"Content-Type": "application/json"}
+    extra = ops.get("alert_webhook_headers")
+    if isinstance(extra, dict):
+        for key, value in extra.items():
+            headers[str(key)] = str(value)
+    if _is_datadog_url(url) and "DD-API-KEY" not in headers:
+        env_name = str(ops.get("alert_webhook_api_key_env") or "DD_API_KEY")
+        api_key = os.environ.get(env_name, "").strip()
+        if api_key:
+            headers["DD-API-KEY"] = api_key
+    return headers
 
 
 def emit_alert(
@@ -50,10 +103,11 @@ def emit_alert(
     url = ops.get("alert_webhook_url")
     if url:
         try:
+            url = str(url)
             req = urllib.request.Request(
-                str(url),
-                data=json.dumps(entry).encode(),
-                headers={"Content-Type": "application/json"},
+                url,
+                data=json.dumps(_webhook_payload(url, entry)).encode(),
+                headers=_webhook_headers(url, ops),
                 method="POST",
             )
             timeout = float(ops.get("alert_webhook_timeout_seconds", 3.0))

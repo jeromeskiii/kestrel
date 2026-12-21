@@ -288,6 +288,52 @@ class MonitorAlertTests(unittest.TestCase):
             self.assertEqual(len(parsed), 1)
             self.assertEqual(parsed[0]["message"], "test alert")
 
+    def test_emit_alert_datadog_webhook_payload_and_key(self):
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir, cfg, _ = make_state(tmp)
+            cfg["ops"] = {
+                "alert_webhook_url": "https://api.datadoghq.com/api/v2/events",
+            }
+            with mock.patch.dict("os.environ", {"DD_API_KEY": "dd-key-123"}), mock.patch(
+                "kestrel.monitor.urllib.request.urlopen"
+            ) as opened:
+                emit_alert(
+                    state_dir,
+                    cfg,
+                    "drawdown_breach",
+                    "drawdown hit",
+                    severity="critical",
+                    details={"pct": 6.2},
+                )
+            self.assertEqual(opened.call_count, 1)
+            req = opened.call_args.args[0]
+            self.assertEqual(req.get_header("Dd-api-key"), "dd-key-123")
+            body = json.loads(req.data.decode())
+            attrs = body["data"]["attributes"]
+            self.assertEqual(attrs["title"], "kestrel drawdown_breach")
+            self.assertEqual(attrs["alert_type"], "error")
+            self.assertIn("drawdown hit", attrs["text"])
+            self.assertIn("alert_type:drawdown_breach", attrs["tags"])
+
+    def test_emit_alert_generic_webhook_posts_raw_entry(self):
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir, cfg, _ = make_state(tmp)
+            cfg["ops"] = {
+                "alert_webhook_url": "https://example.com/hook",
+                "alert_webhook_headers": {"X-Token": "abc"},
+            }
+            with mock.patch("kestrel.monitor.urllib.request.urlopen") as opened:
+                emit_alert(state_dir, cfg, "stale_data", "data is stale")
+            req = opened.call_args.args[0]
+            self.assertEqual(req.get_header("X-token"), "abc")
+            body = json.loads(req.data.decode())
+            self.assertEqual(body["type"], "stale_data")
+            self.assertEqual(body["message"], "data is stale")
+
     def test_order_error_alert_and_monitor_order_check(self):
         from kestrel.cli import main as cli_main
 
