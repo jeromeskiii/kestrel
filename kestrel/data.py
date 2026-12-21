@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import csv
 import json
+import math
 import random
 import urllib.request
 from dataclasses import dataclass
@@ -32,6 +33,53 @@ class Bar:
     low: float
     close: float
     volume: float
+
+
+def _parse_finite_float(value, field: str, source: str) -> float:
+    if isinstance(value, bool):
+        raise DataIntegrityError(f"{source}: invalid {field} value {value!r}")
+    try:
+        num = float(value)
+    except (TypeError, ValueError) as exc:
+        raise DataIntegrityError(
+            f"{source}: invalid {field} value {value!r}"
+        ) from exc
+    if not math.isfinite(num):
+        raise DataIntegrityError(f"{source}: non-finite {field} value {value!r}")
+    return num
+
+
+def _parse_epoch(value, field: str, source: str) -> int:
+    if isinstance(value, bool):
+        raise DataIntegrityError(f"{source}: invalid {field} timestamp {value!r}")
+    try:
+        ts = int(value)
+    except (TypeError, ValueError) as exc:
+        raise DataIntegrityError(
+            f"{source}: invalid {field} timestamp {value!r}"
+        ) from exc
+    if ts <= 0:
+        raise DataIntegrityError(f"{source}: non-positive {field} timestamp {ts}")
+    return ts
+
+
+def _validate_bar(bar: Bar, source: str) -> Bar:
+    for field in ("open", "high", "low", "close"):
+        val = getattr(bar, field)
+        if not math.isfinite(val) or val <= 0:
+            raise DataIntegrityError(f"{source}: invalid {field}={val!r} at {bar.ts}")
+    if not math.isfinite(bar.volume) or bar.volume < 0:
+        raise DataIntegrityError(f"{source}: invalid volume={bar.volume!r} at {bar.ts}")
+    if bar.high < bar.low:
+        raise DataIntegrityError(
+            f"{source}: high ({bar.high}) < low ({bar.low}) at {bar.ts}"
+        )
+    if bar.high < max(bar.open, bar.close) or bar.low > min(bar.open, bar.close):
+        raise DataIntegrityError(
+            f"{source}: OHLC bounds violated at {bar.ts} "
+            f"(o={bar.open} h={bar.high} l={bar.low} c={bar.close})"
+        )
+    return bar
 
 
 _INTERVAL_UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}
@@ -324,30 +372,44 @@ def fetch_binance(
         if end_ms is not None:
             url += f"&endTime={int(end_ms)}"
         raw = get_json(url, timeout=20)
+        if not isinstance(raw, list):
+            raise DataIntegrityError(
+                f"binance: expected list response, got {type(raw).__name__}"
+            )
         if not raw:
             break
+        earliest_open_ms = None
         for k in raw:
+            if not isinstance(k, (list, tuple)) or len(k) < 6:
+                raise DataIntegrityError(f"binance: malformed kline row {k!r}")
+            open_ms = _parse_epoch(k[0], "open_ms", "binance")
+            if earliest_open_ms is None or open_ms < earliest_open_ms:
+                earliest_open_ms = open_ms
             if closed_only:
                 close_ms = (
-                    int(k[6]) if len(k) > 6 else int(k[0]) + sec * 1000 - 1
+                    _parse_epoch(k[6], "close_ms", "binance")
+                    if len(k) > 6
+                    else open_ms + sec * 1000 - 1
                 )
                 if close_ms >= now_ms:
                     continue
-            ts = datetime.fromtimestamp(k[0] / 1000, tz=timezone.utc).replace(tzinfo=None)
-            bars_by_ts[ts] = Bar(
-                ts=ts,
-                open=float(k[1]),
-                high=float(k[2]),
-                low=float(k[3]),
-                close=float(k[4]),
-                volume=float(k[5]),
+            ts = datetime.fromtimestamp(open_ms / 1000, tz=timezone.utc).replace(tzinfo=None)
+            bars_by_ts[ts] = _validate_bar(
+                Bar(
+                    ts=ts,
+                    open=_parse_finite_float(k[1], "open", "binance"),
+                    high=_parse_finite_float(k[2], "high", "binance"),
+                    low=_parse_finite_float(k[3], "low", "binance"),
+                    close=_parse_finite_float(k[4], "close", "binance"),
+                    volume=_parse_finite_float(k[5], "volume", "binance"),
+                ),
+                "binance",
             )
         if len(raw) < want:
             break
         # Binance returns the most recent rows first; page backwards by endTime
         # so backfills older than one 1000-row page still reach the newest bar.
-        first_open_ms = int(raw[0][0])
-        next_end_ms = first_open_ms - 1
+        next_end_ms = earliest_open_ms - 1
         if end_ms is not None and next_end_ms >= end_ms:
             break
         end_ms = next_end_ms
@@ -372,26 +434,38 @@ def fetch_coinbase(
     )
     req = urllib.request.Request(url, headers={"User-Agent": "kestrel/0.1"})
     raw = get_json(req, timeout=20)
-    rows = sorted(raw, key=lambda r: int(r[0]))
+    if not isinstance(raw, list):
+        raise DataIntegrityError(
+            f"coinbase: expected list response, got {type(raw).__name__}"
+        )
+    parsed_rows = []
+    for row in raw:
+        if not isinstance(row, (list, tuple)) or len(row) < 6:
+            raise DataIntegrityError(f"coinbase: malformed candle row {row!r}")
+        parsed_rows.append((_parse_epoch(row[0], "open_ts", "coinbase"), row))
+    parsed_rows.sort(key=lambda item: item[0])
     if closed_only:
         now_naive = normalize_utc(now) if now is not None else utc_now_dt()
         now_ts = int(now_naive.replace(tzinfo=timezone.utc).timestamp())
-        rows = [r for r in rows if int(r[0]) + int(granularity) <= now_ts]
-    rows = rows[-int(limit):]
-    bars = []
-    for row in rows:
-        ts = datetime.fromtimestamp(row[0], tz=timezone.utc).replace(tzinfo=None)
-        bars.append(
+        parsed_rows = [
+            item for item in parsed_rows if item[0] + int(granularity) <= now_ts
+        ]
+    bars_by_ts: dict[datetime, Bar] = {}
+    for open_ts, row in parsed_rows:
+        ts = datetime.fromtimestamp(open_ts, tz=timezone.utc).replace(tzinfo=None)
+        bars_by_ts[ts] = _validate_bar(
             Bar(
                 ts=ts,
-                open=float(row[3]),
-                high=float(row[2]),
-                low=float(row[1]),
-                close=float(row[4]),
-                volume=float(row[5]),
-            )
+                open=_parse_finite_float(row[3], "open", "coinbase"),
+                high=_parse_finite_float(row[2], "high", "coinbase"),
+                low=_parse_finite_float(row[1], "low", "coinbase"),
+                close=_parse_finite_float(row[4], "close", "coinbase"),
+                volume=_parse_finite_float(row[5], "volume", "coinbase"),
+            ),
+            "coinbase",
         )
-    return bars
+    ordered = [bars_by_ts[ts] for ts in sorted(bars_by_ts)]
+    return ordered[-int(limit):]
 
 
 _HYPERLIQUID_API_URL = "https://api.hyperliquid.xyz"
@@ -451,21 +525,28 @@ def fetch_hyperliquid(
     bars_by_ts: dict[datetime, Bar] = {}
     for row in raw:
         if not isinstance(row, dict):
-            continue
-        open_ms = int(row.get("t") or 0)
-        close_ms = int(row.get("T") or (open_ms + sec * 1000 - 1))
+            raise DataIntegrityError(f"hyperliquid: malformed candle row {row!r}")
+        open_ms = _parse_epoch(row.get("t"), "t", "hyperliquid")
+        close_ms = (
+            _parse_epoch(row["T"], "T", "hyperliquid")
+            if row.get("T") is not None
+            else open_ms + sec * 1000 - 1
+        )
         if closed_only and close_ms >= now_ms:
             continue
         ts = datetime.fromtimestamp(
             open_ms / 1000, tz=timezone.utc
         ).replace(tzinfo=None)
-        bars_by_ts[ts] = Bar(
-            ts=ts,
-            open=float(row["o"]),
-            high=float(row["h"]),
-            low=float(row["l"]),
-            close=float(row["c"]),
-            volume=float(row.get("v") or 0.0),
+        bars_by_ts[ts] = _validate_bar(
+            Bar(
+                ts=ts,
+                open=_parse_finite_float(row.get("o"), "o", "hyperliquid"),
+                high=_parse_finite_float(row.get("h"), "h", "hyperliquid"),
+                low=_parse_finite_float(row.get("l"), "l", "hyperliquid"),
+                close=_parse_finite_float(row.get("c"), "c", "hyperliquid"),
+                volume=_parse_finite_float(row.get("v"), "v", "hyperliquid"),
+            ),
+            "hyperliquid",
         )
     ordered = [bars_by_ts[ts] for ts in sorted(bars_by_ts)]
     # Hyperliquid timestamps are ms, close time T is inclusive; drop anything
