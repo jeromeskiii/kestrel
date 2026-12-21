@@ -16,13 +16,13 @@ import csv
 import json
 import math
 import time
-import urllib.error
 import urllib.request
 from collections.abc import Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 
 from .data import Bar
+from .http import get_json
 from .research import moving_block_bootstrap, naive_t_stat
 
 HYPERLIQUID_API_URL = "https://api.hyperliquid.xyz"
@@ -82,18 +82,7 @@ def fetch_hyperliquid_funding(
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        raw = None
-        for attempt in range(8):
-            try:
-                with urllib.request.urlopen(req, timeout=timeout) as resp:
-                    raw = json.loads(resp.read().decode())
-                break
-            except urllib.error.HTTPError as exc:
-                if exc.code not in (429, 500, 502, 503, 504) or attempt == 7:
-                    raise
-                time.sleep(1.5 * (attempt + 1))
-        if raw is None:
-            break
+        raw = get_json(req, timeout=timeout)
         if isinstance(raw, dict):
             if raw.get("error"):
                 raise RuntimeError(f"hyperliquid: {raw['error']}")
