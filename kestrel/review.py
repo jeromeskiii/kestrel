@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -10,6 +9,8 @@ from .backtest import VOL_LOOKBACK_BARS, run_backtest
 from .config import (
     PARAM_GRID,
     ConfigError,
+    append_jsonl,
+    atomic_write_text,
     load_baseline,
     load_config,
     save_baseline,
@@ -737,9 +738,8 @@ def _run_review_locked(state_dir, use_llm: bool = False) -> dict:
             },
         )
     else:
-        report_path.write_text(report)
-        with open(state_paths(state_dir)["history"], "a") as f:
-            f.write(json.dumps(history_entry) + "\n")
+        atomic_write_text(report_path, report)
+        append_jsonl(state_paths(state_dir)["history"], history_entry)
 
     return {
         "review_no": review_no,

@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import json
 import os
+import tempfile
 import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -226,12 +227,58 @@ def init_state(
     return cfg
 
 
+def _fsync_dir(path: Path) -> None:
+    if os.name == "nt":
+        return
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def atomic_write_text(path: Path | str, text: str) -> None:
+    """Write text atomically via temp file + fsync + replace + dir fsync."""
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=p.parent, prefix=f".{p.name}.", suffix=".tmp"
+    )
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, p)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+    _fsync_dir(p.parent)
+
+
+def append_jsonl(path: Path | str, entry: dict) -> None:
+    """Durably append one JSON line, starting on a fresh line after torn writes."""
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    existed = p.exists()
+    payload = (json.dumps(entry) + "\n").encode("utf-8")
+    if existed and p.stat().st_size > 0:
+        with open(p, "rb") as rf:
+            rf.seek(-1, os.SEEK_END)
+            if rf.read(1) != b"\n":
+                payload = b"\n" + payload
+    with open(p, "ab") as f:
+        f.write(payload)
+        f.flush()
+        os.fsync(f.fileno())
+    if not existed:
+        _fsync_dir(p.parent)
+
+
 def save_config(state_dir, cfg: dict) -> None:
     p = state_paths(state_dir)["config"]
-    p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(cfg, indent=2) + "\n")
-    tmp.replace(p)
+    atomic_write_text(p, json.dumps(cfg, indent=2) + "\n")
 
 
 def load_config(state_dir) -> dict:
@@ -293,10 +340,7 @@ def load_baseline(state_dir) -> dict | None:
 
 def save_baseline(state_dir, baseline: dict) -> None:
     p = state_paths(state_dir)["baseline"]
-    p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(baseline, indent=2) + "\n")
-    tmp.replace(p)
+    atomic_write_text(p, json.dumps(baseline, indent=2) + "\n")
 
 
 def resolve_data_path(cfg: dict) -> Path:

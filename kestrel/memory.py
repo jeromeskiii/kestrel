@@ -5,7 +5,7 @@ from pathlib import Path
 
 from . import llm
 from .backtest import run_backtest
-from .config import state_paths, utc_now
+from .config import append_jsonl, state_paths, utc_now
 from .venue import funding_bps_per_day, validate_market_config
 
 RECALL_SAME = 5
@@ -23,10 +23,7 @@ def memory_path(state_dir, path: Path | None = None) -> Path:
 
 
 def _append(state_dir, entry: dict) -> None:
-    p = memory_path(state_dir)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    with open(p, "a") as f:
-        f.write(json.dumps(entry) + "\n")
+    append_jsonl(memory_path(state_dir), entry)
 
 
 def append_entry(state_dir, entry: dict) -> None:
