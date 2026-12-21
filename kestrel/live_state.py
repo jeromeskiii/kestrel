@@ -31,9 +31,11 @@ from .ledger import append_trades
 from .monitor import emit_alert
 from .risk import (
     RiskError,
+    advance_protection_bars,
     check_order_allowed,
     evaluate_risk,
     record_auto_halt,
+    record_exit,
     risk_status,
     resolve_risk_config,
 )
@@ -235,6 +237,21 @@ class LivePositionStateMachine:
                 pass
         self.state["open_orders"] = []
 
+    def _record_risk_exit(self, trade) -> None:
+        """Persist post-exit cooldown/loss-streak state for the traded symbol."""
+        if trade is None:
+            return
+        risk_cfg = resolve_risk_config(self.cfg)
+        if risk_cfg["cooldown_bars"] <= 0 and risk_cfg["max_consecutive_losses"] <= 0:
+            return
+        record_exit(
+            self.state_dir,
+            self.symbol,
+            reason=str(trade.exit_reason),
+            pnl=float(trade.pnl),
+            cfg=self.cfg,
+        )
+
     def _record_broker_close(
         self,
         *,
@@ -279,6 +296,7 @@ class LivePositionStateMachine:
         )
         self.state["position"] = None
         self.state["entry_price"] = None
+        self._record_risk_exit(trade)
         return trade
 
     def _finalize_broker_close_if_flat(self, bar=None) -> tuple[list[str], Trade | None]:
@@ -870,6 +888,7 @@ class LivePositionStateMachine:
         )
         self.state["position"] = None
         self.state["entry_price"] = None
+        self._record_risk_exit(trade)
         return trade, fill
 
     def _open_position(
@@ -1230,6 +1249,11 @@ class LivePositionStateMachine:
 
         params = {**DEFAULT_PARAMS, **dict(self.cfg.get("params") or {})}
         costs = {**DEFAULT_COSTS, **dict(self.cfg.get("costs") or {})}
+        risk_cfg = resolve_risk_config(self.cfg)
+        protections_enabled = (
+            risk_cfg["cooldown_bars"] > 0
+            or risk_cfg["max_consecutive_losses"] > 0
+        )
         closes = [b.close for b in closed]
         fast_ma = int(params["fast_ma"])
         slow_ma = int(params["slow_ma"])
@@ -1296,7 +1320,13 @@ class LivePositionStateMachine:
             start_idx = len(closed) - 1
         sync_actions: list[str] = []
         sync_trades: list[Trade] = []
+        first_bar_decayed = False
         if self._is_broker_mode and start_idx is not None:
+            # Consume the bar's protection window before broker sync can record
+            # this bar's protective exit, matching the paper/backtest ordering.
+            if protections_enabled:
+                advance_protection_bars(self.state_dir, 1, symbols=[self.symbol])
+                first_bar_decayed = True
             sync_actions, sync_trades = self._broker_sync(bar=closed[start_idx])
 
         processed = 0
@@ -1306,6 +1336,8 @@ class LivePositionStateMachine:
         actions: list[str] = []
         account_events: list[dict] = []
         for i in range(start_idx, len(closed)):
+            if protections_enabled and not (first_bar_decayed and i == start_idx):
+                advance_protection_bars(self.state_dir, 1, symbols=[self.symbol])
             trade, bar_actions, bar_fills, bar_funding = self._process_bar(
                 closed, i, fast, slow, vols, params, costs
             )

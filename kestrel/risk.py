@@ -40,7 +40,98 @@ def resolve_risk_config(cfg: dict | None) -> dict:
         "max_orders_per_day": int(risk.get("max_orders_per_day", 0) or 0),
         "max_drawdown_pct": float(risk.get("max_drawdown_pct", 0.0) or 0.0),
         "failure_floor_pct": float(risk.get("failure_floor_pct", 0.0) or 0.0),
+        "cooldown_bars": max(0, int(risk.get("cooldown_bars", 0) or 0)),
+        "max_consecutive_losses": max(
+            0, int(risk.get("max_consecutive_losses", 0) or 0)
+        ),
     }
+
+
+def default_symbol_protection_state() -> dict:
+    """Per-symbol post-exit protection counters (off unless configured)."""
+    return {
+        "consecutive_losses": 0,
+        "cooldown_remaining": 0,
+        "lock_remaining": 0,
+        "last_exit_reason": None,
+        "last_exit_ts": None,
+        "last_exit_pnl": None,
+    }
+
+
+def normalize_symbol_protection_state(raw) -> dict:
+    sym = default_symbol_protection_state()
+    if isinstance(raw, dict):
+        for key in ("consecutive_losses", "cooldown_remaining", "lock_remaining"):
+            try:
+                sym[key] = max(0, int(raw.get(key, 0) or 0))
+            except (TypeError, ValueError):
+                sym[key] = 0
+        sym["last_exit_reason"] = raw.get("last_exit_reason")
+        sym["last_exit_ts"] = raw.get("last_exit_ts")
+        sym["last_exit_pnl"] = raw.get("last_exit_pnl")
+    return sym
+
+
+def decay_protection_state(sym: dict, bars: int = 1) -> dict:
+    """Consume ``bars`` of pending cooldown/lock for one symbol's state."""
+    for _ in range(max(0, int(bars))):
+        if int(sym.get("cooldown_remaining", 0) or 0) > 0:
+            sym["cooldown_remaining"] = int(sym["cooldown_remaining"]) - 1
+        if int(sym.get("lock_remaining", 0) or 0) > 0:
+            sym["lock_remaining"] = int(sym["lock_remaining"]) - 1
+    return sym
+
+
+def apply_exit_protection(
+    sym: dict,
+    *,
+    reason: str,
+    pnl: float,
+    cooldown_bars: int = 0,
+    max_consecutive_losses: int = 0,
+) -> dict:
+    """Update per-symbol protection state for one closed trade.
+
+    Shared by live state and the backtest so both engines apply identical rules.
+    * Any losing exit, or any stop-loss, starts ``cooldown_bars`` of no-entry.
+    * A win resets the consecutive-loss streak.
+    * Reaching ``max_consecutive_losses`` locks the symbol for at least one bar
+      (or ``cooldown_bars`` if longer) and consumes the streak.
+    """
+    losing = float(pnl) <= 0.0
+    if losing:
+        sym["consecutive_losses"] = int(sym.get("consecutive_losses", 0) or 0) + 1
+    else:
+        sym["consecutive_losses"] = 0
+    cooldown = max(0, int(cooldown_bars or 0))
+    if (losing or str(reason) == "stop_loss") and cooldown > 0:
+        sym["cooldown_remaining"] = max(
+            int(sym.get("cooldown_remaining", 0) or 0), cooldown
+        )
+    cap = max(0, int(max_consecutive_losses or 0))
+    if cap > 0 and int(sym.get("consecutive_losses", 0) or 0) >= cap:
+        lock = max(cooldown, 1)
+        sym["lock_remaining"] = max(
+            int(sym.get("lock_remaining", 0) or 0), lock
+        )
+        sym["consecutive_losses"] = 0
+    sym["last_exit_reason"] = str(reason)
+    sym["last_exit_pnl"] = round(float(pnl), 4)
+    return sym
+
+
+def protection_block_reason(sym: dict | None) -> str | None:
+    """Return why a new entry is blocked for this symbol, or None."""
+    if not isinstance(sym, dict):
+        return None
+    cooldown = int(sym.get("cooldown_remaining", 0) or 0)
+    if cooldown > 0:
+        return f"cooldown active: {cooldown} bar(s) remaining"
+    lock = int(sym.get("lock_remaining", 0) or 0)
+    if lock > 0:
+        return f"loss lock active: {lock} bar(s) remaining"
+    return None
 
 
 def _default_risk_state() -> dict:
@@ -58,6 +149,7 @@ def _default_risk_state() -> dict:
             "equity": None,
             "daily_pnl_pct": 0.0,
         },
+        "symbols": {},
     }
 
 
@@ -79,7 +171,81 @@ def load_risk_state(state_dir) -> dict:
     if isinstance(data.get("daily"), dict):
         daily.update(data["daily"])
     base["daily"] = daily
+    symbols = data.get("symbols")
+    base["symbols"] = {
+        str(k).upper(): normalize_symbol_protection_state(v)
+        for k, v in symbols.items()
+    } if isinstance(symbols, dict) else {}
     return base
+
+
+def symbol_protection_state(state_dir, symbol: str) -> dict:
+    state = load_risk_state(state_dir)
+    raw = (state.get("symbols") or {}).get(str(symbol).upper())
+    return normalize_symbol_protection_state(raw)
+
+
+def record_exit(
+    state_dir,
+    symbol: str,
+    *,
+    reason: str,
+    pnl: float,
+    cfg: dict | None = None,
+    now=None,
+) -> dict:
+    """Persist post-exit cooldown/loss-streak state in state/risk.json."""
+    risk_cfg = resolve_risk_config(cfg)
+    state = load_risk_state(state_dir)
+    key = str(symbol).upper()
+    symbols = state.get("symbols")
+    if not isinstance(symbols, dict):
+        symbols = {}
+    sym = normalize_symbol_protection_state(symbols.get(key))
+    apply_exit_protection(
+        sym,
+        reason=reason,
+        pnl=pnl,
+        cooldown_bars=risk_cfg["cooldown_bars"],
+        max_consecutive_losses=risk_cfg["max_consecutive_losses"],
+    )
+    sym["last_exit_ts"] = (
+        normalize_utc(now).strftime("%Y-%m-%dT%H:%M:%SZ")
+        if isinstance(now, datetime)
+        else utc_now()
+    )
+    symbols[key] = sym
+    state["symbols"] = symbols
+    state["updated_at"] = utc_now()
+    _save_risk_state(state_dir, state)
+    return sym
+
+
+def advance_protection_bars(
+    state_dir, bars: int = 1, *, symbols: list[str] | None = None
+) -> dict:
+    """Decay cooldown/loss-lock counters by ``bars`` processed bars."""
+    if int(bars) <= 0:
+        return load_risk_state(state_dir).get("symbols") or {}
+    state = load_risk_state(state_dir)
+    raw_symbols = state.get("symbols")
+    if not isinstance(raw_symbols, dict) or not raw_symbols:
+        return {}
+    wanted = {str(s).upper() for s in symbols} if symbols else None
+    changed = False
+    for key, raw in list(raw_symbols.items()):
+        if wanted is not None and key not in wanted:
+            continue
+        sym = normalize_symbol_protection_state(raw)
+        before = (sym["cooldown_remaining"], sym["lock_remaining"])
+        decay_protection_state(sym, bars)
+        if before != (sym["cooldown_remaining"], sym["lock_remaining"]):
+            changed = True
+        raw_symbols[key] = sym
+    if changed:
+        state["updated_at"] = utc_now()
+        _save_risk_state(state_dir, state)
+    return raw_symbols
 
 
 def _save_risk_state(state_dir, state: dict) -> None:
@@ -190,6 +356,7 @@ def risk_status(state_dir, cfg: dict | None = None) -> dict:
         "halted_at": state.get("halted_at")
         or (manual.get("at") if manual is not None else None),
         "daily": state.get("daily", {}),
+        "protections": state.get("symbols", {}),
         "last_check_at": state.get("last_check_at"),
         "updated_at": state.get("updated_at"),
     }
@@ -340,6 +507,14 @@ def check_order_allowed(
             if isinstance(r, dict)
         )
         raise RiskHaltError(f"trading halted: {reason_text or 'kill switch engaged'}")
+
+    if risk_cfg["cooldown_bars"] > 0 or risk_cfg["max_consecutive_losses"] > 0:
+        sym = symbol_protection_state(state_dir, symbol)
+        blocked = protection_block_reason(sym)
+        if blocked:
+            raise RiskLimitError(
+                f"{str(symbol).upper()} entry blocked: {blocked}"
+            )
 
     side = str(side).lower()
     if side not in ("buy", "sell"):

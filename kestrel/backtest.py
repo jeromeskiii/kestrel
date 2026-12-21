@@ -7,6 +7,12 @@ from datetime import timedelta
 
 from .cost_engine import cost_summary, edge_for_gap, entry_passes_cost_gate
 from .data import Bar
+from .risk import (
+    apply_exit_protection,
+    decay_protection_state,
+    default_symbol_protection_state,
+    protection_block_reason,
+)
 
 VOL_LOOKBACK_BARS = 20
 
@@ -221,11 +227,16 @@ def run_backtest(
     funding_bps_per_day: float = 0.0,
     edge_model=None,
     entry_allowed: Sequence[bool] | None = None,
+    risk: dict | None = None,
 ) -> BacktestResult:
     """Event-driven backtest. Signals use close[t]; execution happens at open[t+1].
 
     Conservative intrabar rule: if a bar touches both SL and TP, it counts as SL.
     Fees and slippage are charged on every entry and exit.
+
+    ``risk`` mirrors the live risk config: ``cooldown_bars`` blocks re-entry for
+    N bars after a losing/stop exit and ``max_consecutive_losses`` locks the
+    symbol after a loss streak. Both default to 0 (off).
     """
     if end_idx is None:
         end_idx = len(bars)
@@ -247,6 +258,13 @@ def run_backtest(
     fee_rate = float(costs["fee_bps"]) / 10000.0
     slip_rate = float(costs["slippage_bps"]) / 10000.0
     funding_rate = float(funding_bps_per_day) / 10000.0
+    risk_cfg = dict(risk or {})
+    cooldown_bars = max(0, int(risk_cfg.get("cooldown_bars", 0) or 0))
+    max_consecutive_losses = max(
+        0, int(risk_cfg.get("max_consecutive_losses", 0) or 0)
+    )
+    protections_enabled = cooldown_bars > 0 or max_consecutive_losses > 0
+    sym_protection = default_symbol_protection_state()
 
     closes = [b.close for b in bars]
     fast = sma(closes, fast_ma)
@@ -301,6 +319,15 @@ def run_backtest(
         exit_fee = units * px * fee_rate
         total_fees = entry_fee + exit_fee
         cash += gross - exit_fee
+        net = gross - total_fees - position_funding
+        if protections_enabled:
+            apply_exit_protection(
+                sym_protection,
+                reason=reason,
+                pnl=net,
+                cooldown_bars=cooldown_bars,
+                max_consecutive_losses=max_consecutive_losses,
+            )
         trades.append(
             Trade(
                 entry_idx=entry_idx,
@@ -313,7 +340,7 @@ def run_backtest(
                 units=round(units, 6),
                 gross_pnl=round(gross, 4),
                 fees=round(total_fees, 4),
-                pnl=round(gross - total_fees - position_funding, 4),
+                pnl=round(net, 4),
                 exit_reason=reason,
                 funding=round(position_funding, 4),
             )
@@ -326,6 +353,8 @@ def run_backtest(
 
     for t in range(start_idx, end_idx):
         bar = bars[t]
+        if protections_enabled:
+            decay_protection_state(sym_protection, 1)
 
         # 1) Execute last bar's desired position at this bar's open.
         if pending is not None and t >= slow_ma - 1:
@@ -382,6 +411,9 @@ def run_backtest(
             if trend == -1 and not allow_short:
                 desired = 0
             elif gap < min_momentum:
+                desired = 0
+            elif trend != side and protection_block_reason(sym_protection):
+                # Post-exit cooldown / loss lock blocks new entries and flips.
                 desired = 0
             # Cost gate only blocks opening or flipping; a held trend keeps running.
             # Without a fitted edge model the MA gap stands in as the edge.
