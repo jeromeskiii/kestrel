@@ -14,4 +14,6 @@ state-challenger/*
 state-challenger-eth/*
 !state-challenger-eth/PREREG.json
 !state-challenger-eth/fills.csv
+.hypothesis/
+.venv-hyp/
 .toxiproxy/
